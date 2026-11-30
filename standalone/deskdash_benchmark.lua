@@ -1,6 +1,5 @@
 local time = require("ui/time")
-local ok, version = pcall(require, "deskdash_version")
-if not ok then version = "dev" end
+local Log = require("deskdash_log")
 
 local Bench = {}
 
@@ -33,13 +32,12 @@ function Bench.finish(sample, stats)
     sample.phases[#sample.phases + 1] = { "total", time.to_ms(time.now() - sample.started) }
     for _, phase in ipairs(sample.phases) do Bench.add(stats, sample.kind .. "." .. phase[1], phase[2]) end
     if not sample.write then return end
-    local file = io.open("/tmp/deskdash_bench.tsv", "a")
-    if not file then return end
+    local lines = {}
     local stamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
     for _, phase in ipairs(sample.phases) do
-        file:write(string.format("%s\t%s\t%s\t%s\t%.1f\n", stamp, version, sample.kind, phase[1], phase[2]))
+        lines[#lines + 1] = string.format("%s\tdev\t%s\t%s\t%.1f\n", stamp, sample.kind, phase[1], phase[2])
     end
-    file:close()
+    Log.append("/tmp/deskdash_bench.tsv", 256 * 1024, table.concat(lines))
 end
 
 return Bench

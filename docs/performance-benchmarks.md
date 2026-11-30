@@ -1,6 +1,6 @@
 # PW4 power and latency testing
 
-Use the [optional SSH setup](../CONTRIBUTING.md#optional-kindle-development-tools) on a Kindle Paperwhite 4. Record the firmware, KOReader and WallDash versions, orientation, power source, frontlight, and Wi-Fi state. Compare runs with the same conditions and keep charger-powered latency tests separate from battery tests.
+Use the [optional SSH setup](../CONTRIBUTING.md#optional-kindle-development-tools) on a Kindle Paperwhite 4. Record the firmware and WallDash build, orientation, power source, frontlight, and Wi-Fi state. Compare runs with the same conditions and keep charger-powered latency tests separate from battery tests.
 
 ## Latency
 
@@ -31,6 +31,10 @@ python tools/power.py --metrics
 
 The tools read the hourly power and timing logs from `/mnt/us/deskdash_power.csv` and `/mnt/us/deskdash_metrics.csv`. Compare average discharge current, awake fraction, weather retries, and Wi-Fi time. Compare daytime and the 02:00–05:00 night window separately. Missing hourly samples are worth checking against the device log before calculating an average.
 
-The current estimate uses the BD71827 gauge's raw coulomb counter when available. Awake time comes from KOReader's monotonic clock and can include up to about a second of RTC rounding per wake. The runtime estimate uses a 1,503 mAh reference capacity, so measure your device's full discharge for a battery-life figure.
+The current estimate uses the BD71827 gauge's raw coulomb counter when available. Awake time comes from the monotonic clock and can include up to about a second of RTC rounding per wake. The runtime estimate uses a 1,503 mAh reference capacity, so measure your device's full discharge for a battery-life figure.
 
 In a November 2026 test on one PW4 with firmware 5.18.1, Wi-Fi off and touch unlocked, bare `rtcwake` suspend drew about 3.1 mA and stock `powerd` suspend about 2.5 mA (±0.3 mA). These estimates cover suspend alone. The running dashboard also wakes to refresh the screen and fetch weather. The test procedure is in `tools/floor_test.sh` and may require a power-button wake from stock suspend.
+
+## Unexpected reboots
+
+WallDash brackets each `mem` cycle with `walldash: mem` markers in the kernel log and enables device callback logging for that cycle. The PW4 firmware saves the previous boot's kernel ring buffer under `/var/local/printklogs`. After an unexpected reboot, reconnect Wi-Fi and start SSH if needed, then run `python tools/kctl.py resume-logs` to save the kernel and WallDash logs to `tools/inbox`. The last begin marker without a matching return narrows the search to the callbacks and other kernel events that follow it. The kernel ring is bounded, so it contains only recent messages and can be incomplete after a reset.

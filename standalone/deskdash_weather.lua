@@ -14,7 +14,7 @@ end
 
 local function curl(url, headers)
     -- Clear KOReader's LD_LIBRARY_PATH so the system curl uses the system OpenSSL, not KOReader's bundled one.
-    local p = io.popen("LD_LIBRARY_PATH= curl -s -f -m 20 " .. (headers or "") .. " " .. shellQuote(url) .. " 2>/tmp/deskdash_curl.err")
+    local p = io.popen("LD_LIBRARY_PATH= curl -sS -f -m 20 " .. (headers or "") .. " " .. shellQuote(url))
     if not p then return nil end
     local body = p:read("*a")
     p:close()
@@ -27,8 +27,9 @@ end
 function Weather.curlAll(requests, prefix)
     local cmd = { "export LD_LIBRARY_PATH=;" }
     for i, r in ipairs(requests) do
-        cmd[#cmd + 1] = string.format("curl -s -f -m 20 %s %s >%s 2>/dev/null &",
-            r.headers or "", shellQuote(r.url), shellQuote(prefix .. i))
+        local output = shellQuote(prefix .. i)
+        cmd[#cmd + 1] = string.format("(curl -sS -f -m 20 %s %s >%s || rm -f %s) &",
+            r.headers or "", shellQuote(r.url), output, output)
     end
     cmd[#cmd + 1] = "wait"
     os.execute(table.concat(cmd, " "))
@@ -499,27 +500,6 @@ function Weather.activeAlert(alerts, now, fmt, template)
         if not ends then return a.event end
         if ends > now then return string.format(template or "%s until %s", a.event, fmt(ends)) end
     end
-end
-
---- Is "local" epoch t inside the night window night = { from = h, to = h } (local hours, [from, to))?
-function Weather.isNight(t, night)
-    local h = tonumber(os.date("!%H", t))
-    return h >= night.from and h < night.to
-end
-
---- Seconds from "local" epoch t to the next wake-up: the next minute, or at night the next multiple of night.step
---- minutes (never past the end of the night).
-function Weather.secondsToNextWake(t, night)
-    local m, s = tonumber(os.date("!%M", t)), tonumber(os.date("!%S", t))
-    local step = Weather.isNight(t, night) and night.step or 1
-    return (step - m % step) * 60 - s
-end
-
---- Seconds from "local" epoch t to the next weather slot: wall-clock minutes offset, offset + step, ... (step divides
---- 60), at least gap seconds away. E.g. step 30, offset 3 -> :03 and :33, a few minutes after NWS stations report.
-function Weather.secondsToSlot(t, step, offset, gap)
-    local s, o = step * 60, offset * 60
-    return (math.floor((t + gap - o) / s) + 1) * s + o - t
 end
 
 --- Moon phase at a UTC epoch: name, illuminated fraction (0..1), icon.

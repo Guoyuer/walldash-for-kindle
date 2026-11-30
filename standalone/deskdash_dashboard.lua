@@ -8,16 +8,15 @@ local Device = require("device")
 local Font = require("ui/font")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
-local GestureRange = require("ui/gesturerange")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan = require("ui/widget/horizontalspan")
-local InputContainer = require("ui/widget/container/inputcontainer")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local LeftContainer = require("ui/widget/container/leftcontainer")
 local LineWidget = require("ui/widget/linewidget")
 local OverlapGroup = require("ui/widget/overlapgroup")
 local RightContainer = require("ui/widget/container/rightcontainer")
 local TextWidget = require("ui/widget/textwidget")
-local UIManager = require("ui/uimanager")
+local Loop = require("loop")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
 local Widget = require("ui/widget/widget")
@@ -28,6 +27,11 @@ local Bench = require("deskdash_benchmark")
 local WeatherJob = require("deskdash_weather_job")
 local Chinese = require("deskdash_chinese")
 local Curve = require("deskdash_curve")
+local Log = require("deskdash_log")
+local Schedule = require("schedule")
+local Settings = require("settings")
+local Power = require("pw4_power")
+local readFile = Power.readFile
 local parseWallTime = Weather.parseWallTime
 local Screen = Device.screen
 
@@ -42,28 +46,17 @@ local SANS, BOLD, ICONS = "NotoSans-Regular.ttf", "NotoSans-Bold.ttf", "nerdfont
 local HEAVY = BOLD   -- big numerals (KOReader can't see the Kindle's Amazon Ember)
 
 local PAGES = 4
-local IDLE_RETURN = 120          -- seconds on another page before returning to "Now"
--- Weather fetches run at fixed wall-clock minutes, a few minutes after NWS stations' hourly reports (~:51-:56).
--- Each one switches Wi-Fi on for ~10 s, so it runs hourly on battery.
-local WEATHER_STEP = 15          -- minutes between fetches when plugged in
-local WEATHER_STEP_BATTERY = 60  -- minutes between fetches on battery (stations and NBM update hourly)
-local WEATHER_SLOT = 3           -- slot offset in minutes: :03, :18, :33, :48 (battery: :03)
-local WEATHER_GAP = 5 * 60       -- a manual refresh doesn't trigger another fetch within this many seconds
-local WEATHER_RETRY_MAX = 15 * 60  -- failed automatic fetches back off from 1 min to this
 local WEATHER_TIMEOUT = time.s(120) -- Wi-Fi, location, station discovery and forecast combined
 local AQ_EVERY = 55 * 60         -- the CAMS AQI estimate is hourly; fetch it at most this often
 local FLASH_EVERY = 30           -- flashing full refresh when the minute is a multiple of this
 -- Battery mode: on battery, suspend to RAM between minute updates (e-ink keeps the picture).
-local AWAKE_AFTER_INPUT = 60     -- stay awake this long after a touch / power-button wake
 local LOW_BATTERY = 20           -- % at which a "charge me" badge appears (on battery only)
 local POWER_LOG = "/mnt/us/deskdash_power.csv"   -- hourly power stats; analyse with tools/power.py
 local METRICS_LOG = "/mnt/us/deskdash_metrics.csv"   -- hourly per-phase timings; tools/power.py --metrics
+local POWER_LOG_LIMIT = 256 * 1024
+local METRICS_LOG_LIMIT = 2 * 1024 * 1024
+local LOG_FREE_RESERVE = 16 * 1024 * 1024
 local BAT = "/sys/class/power_supply/bd71827_bat/"
--- Night (local hours [from, to)): wake only every `step` minutes and don't fetch the weather.
-local NIGHT = { from = 2, to = 5, step = 10 }
-local RTC = "/dev/rtc1"          -- the wake-capable RTC on the PW4 (snvs)
-local RTC_ERROR = "/tmp/deskdash_rtcwake.err"
-local SUSPEND_FAILURE_LIMIT = 3
 local ROTATION_FILE = "/tmp/deskdash_rotation"
 
 -- Font:getFace() scales sizes by DPI; we think in screen pixels.
@@ -127,7 +120,7 @@ local function place(group, widget, x, y, w)
     table.insert(group, widget)
 end
 
-local Dashboard = InputContainer:extend{
+local Dashboard = WidgetContainer:extend{
     covers_fullscreen = true,
     settings = nil,  -- { units=, clock_24h=, lat=, lon=, city= }
 }
@@ -136,12 +129,6 @@ function Dashboard:layoutScreen()
     self.W, self.H = Screen:getWidth(), Screen:getHeight()
     self.landscape = self.W > self.H
     self.dimen = Geom:new{ x = 0, y = 0, w = self.W, h = self.H }
-    self.ges_events = {
-        Swipe = { GestureRange:new{ ges = "swipe", range = self.dimen } },
-        Tap = { GestureRange:new{ ges = "tap", range = self.dimen } },
-        -- Closing needs a deliberate long-press, so a stray swipe on the wall can't exit.
-        Hold = { GestureRange:new{ ges = "hold", range = self.dimen } },
-    }
 end
 
 function Dashboard:applyOrientation()
@@ -154,22 +141,17 @@ function Dashboard:init()
     self.previous_rotation = Screen:getRotationMode()
     self:applyOrientation()
     self.page = 1
-    self.last_touch = os.time()
+    self.schedule = Schedule.new(Power:external(), os.time())
     self._tick = function() self:onTick() end
     self._poll = function() self:pollCommand() end
     self._sleep = function() self:sleepUntilNextMinute() end
     self._ready = function() self:reportReady() end
     self._initial_fetch = function() self:refreshWeather() end
     self._check_weather = function() self:checkWeather() end
-    self.next_fetch_at = math.huge
     self:resetPowerStats()
-    self.pw.ac = self:onExternalPower()
-    if Device:isKindle() then   -- a crash while locked would leave the touchscreen dead
-        local f = io.open("/proc/touch", "w")
-        if f then f:write("unlock"); f:close() end
-    end
+    Power:resetTouch()
     self:rebuild()
-    self:takePower()
+    self.power_failed = not Power:setScreenSaverBlocked(true)
     self:scheduleTick()
 end
 
@@ -182,7 +164,7 @@ function Dashboard:writeRotation()
 end
 
 function Dashboard:onShow()
-    UIManager:nextTick(self._ready)
+    Loop:nextTick(self._ready)
 end
 
 function Dashboard:reportReady()
@@ -191,17 +173,16 @@ function Dashboard:reportReady()
         return
     end
     self:writeRotation()
-    UIManager:forceRePaint()
-    UIManager:waitForVSync()
+    Loop:forceRePaint()
+    Loop:waitForVSync()
     logger.info("deskdash: dashboard up")   -- deploy verifies the painted screen independently of weather
-    UIManager:scheduleIn(1, self._initial_fetch)
-    UIManager:scheduleIn(1, self._poll)
+    Loop:scheduleIn(1, self._initial_fetch)
+    Loop:scheduleIn(1, self._poll)
 end
 
--- Debug/remote control: next|prev|refresh|weather ready|close|quit|restart|sleep|demo|demo off|page N|tap X Y.
+-- Debug/remote control: next|prev|refresh|weather ready|close|quit|sleep|demo|demo off|page N|tap X Y.
 -- ("demo" shows fake alert/rain/low-battery notices and a two-line condition, to check their layout.)
--- ("sleep" forces one battery-mode sleep even when plugged in; "restart" reloads KOReader + plugin quickly.)
--- (KOReader grabs the touchscreen, so injected touches can't reach it.)
+-- ("sleep" forces one battery-mode sleep even when plugged in.)
 local CMD_FILE = "/tmp/deskdash_cmd"
 local ACK_FILE = "/tmp/deskdash_ack"
 
@@ -215,9 +196,9 @@ local function writeCommandAck(id, ok)
 end
 
 function Dashboard:ackCommand(id, ok, sample)
-    UIManager:forceRePaint()
+    Loop:forceRePaint()
     Bench.mark(sample, "submit")
-    UIManager:waitForVSync()
+    Loop:waitForVSync()
     Bench.mark(sample, "epdc_wait")
     Bench.finish(sample, self.pw.stats)
     writeCommandAck(id, ok)
@@ -232,7 +213,7 @@ function Dashboard:pollCommand()
         local id, request = cmd:match("^@(%x+) (.+)$")
         if id then
             cmd = request
-            self.last_touch = os.time()
+            self.schedule:touch(os.time())
         end
         local handled = true
         local kind = cmd == "refresh" and "refresh_input" or "command"
@@ -240,8 +221,9 @@ function Dashboard:pollCommand()
         logger.info("deskdash: command", cmd)
         if cmd == "bench on" or cmd == "bench off" then self.benchmark = cmd == "bench on"
         elseif cmd == "sleep" then
-            self.last_touch, self.force_sleep = 0, true
-            UIManager:unschedule(self._tick)
+            self.schedule:touch(0)
+            self.force_sleep = true
+            Loop:unschedule(self._tick)
             self:onTick()
         elseif cmd == "flush" then self:logPower("flush")   -- write the hourly power/metrics rows now
         elseif cmd == "demo" or cmd == "demo off" then self.demo = (cmd == "demo"); self:redraw("full")
@@ -249,15 +231,12 @@ function Dashboard:pollCommand()
         elseif cmd == "prev" then self:onSwipe(nil, { direction = "east" })
         elseif cmd == "refresh" then self:onTap()
         elseif cmd == "weather ready" then
-            if self.next_fetch_at == math.huge then self:refreshWeather() end
+            if self.schedule.weather_at == math.huge then self:refreshWeather() end
         elseif cmd == "close" then
             if id then self.after_close = function() self:ackCommand(id, true) end end
             self:onClose()
             return
-        elseif cmd == "quit" or cmd == "restart" then
-            -- quit: clean exit (menu > Exit), koreader.sh restores the Kindle UI (slow).
-            -- restart: exit code 85, koreader.sh just relaunches KOReader (fast; used by deploy).
-            self.after_close = cmd == "quit" and UIManager.quit or UIManager.restartKOReader
+        elseif cmd == "quit" then
             self:onClose()
             return
         elseif cmd:match("^page [1-4]$") then
@@ -277,42 +256,16 @@ function Dashboard:pollCommand()
             Bench.finish(sample, self.pw.stats)
         end
     end
-    UIManager:scheduleIn(1, self._poll)
-end
-
-local function commandOK(rc)
-    return rc == 0 or rc == true
-end
-
-local function setPowerProperty(service, property, value)
-    local rc = os.execute("timeout -s KILL 3 lipc-set-prop com.lab126." .. service .. " " .. property .. " " .. value)
-    if commandOK(rc) then return true end
-    logger.warn("deskdash: failed to set", property, value, rc)
-    return false
-end
-
-local function getPowerProperty(service, property)
-    local p = io.popen("timeout -s KILL 3 lipc-get-prop com.lab126." .. service .. " " .. property .. " 2>/dev/null")
-    if not p then return end
-    local value = p:read("*l")
-    p:close()
-    return value
-end
-
--- Keeps the stock powerd from suspending by itself; the dashboard does its own rtcwake cycles. KOReader's
--- autosuspend plugin is disabled by main.lua (this Kindle is only a wall clock), so there's nothing else to hand over.
-function Dashboard:takePower()
-    if not Device:isKindle() then return end
-    self.power_failed = not setPowerProperty("powerd", "preventScreenSaver", 1)
+    Loop:scheduleIn(1, self._poll)
 end
 
 -- ---------------------------------------------------------------- data
 
 function Dashboard:refreshWeather(manual)
     if self.weather_job then return end
-    local job = { initial = self.next_fetch_at == math.huge, manual = manual, units = self.settings.units }
+    local job = { initial = self.schedule.weather_at == math.huge, manual = manual, units = self.settings.units }
     self.pw.fetches = self.pw.fetches + 1
-    self:setWifi(true)
+    Power:setWifi(true)
     local pid, err = WeatherJob.start{ settings = self.settings, station = self.station,
         kindle = Device:isKindle(), benchmark = self.benchmark,
         want_aq = manual or not self.aq_at or os.time() - self.aq_at >= AQ_EVERY }
@@ -324,7 +277,7 @@ function Dashboard:refreshWeather(manual)
     job.pid = pid
     job.deadline = time.now() + WEATHER_TIMEOUT
     self.weather_job = job
-    UIManager:scheduleIn(0.25, self._check_weather)
+    Loop:scheduleIn(0.25, self._check_weather)
 end
 
 function Dashboard:finishWeather(job, result)
@@ -342,27 +295,22 @@ function Dashboard:finishWeather(job, result)
         self.obs = result.obs or self.obs
         self.station = result.station or self.station
     end
-    if result and result.data then
-        self.weather_retry = nil
-    else
-        self.pw.fails = self.pw.fails + 1
-        self.weather_retry = math.min((self.weather_retry or 30) * 2, WEATHER_RETRY_MAX)
-    end
-    local step = self:onExternalPower() and WEATHER_STEP or WEATHER_STEP_BATTERY
-    self.next_fetch_at = os.time()
-        + (self.weather_retry or Weather.secondsToSlot(self:localNow(), step, WEATHER_SLOT, WEATHER_GAP))
-    logger.info("deskdash: next weather at", os.date("!%H:%M", self.next_fetch_at - os.time() + self:localNow()))
+    local ok = result and result.data ~= nil
+    if not ok then self.pw.fails = self.pw.fails + 1 end
+    local wall, local_now = os.time(), self:localNow()
+    self.schedule:weatherFinished(wall, local_now, ok, Power:external())
+    logger.info("deskdash: next weather at", os.date("!%H:%M", self.schedule.weather_at - wall + local_now))
     if job.initial then self:logPower("start") end
     self:redraw(job.manual and "full" or "ui")
     -- The units setting changed while this request was in flight: its values are in the old units.
     if result and result.data and job.units ~= self.settings.units then
-        UIManager:nextTick(function() self:refreshWeather(true) end)
+        Loop:nextTick(function() self:refreshWeather(true) end)
     end
     if job.ack then self:ackCommand(job.ack, self.page_ok) end
 end
 
 local function discardWeather(pid)
-    if not WeatherJob.take(pid, true) then UIManager:scheduleIn(0.25, discardWeather, pid) end
+    if not WeatherJob.take(pid, true) then Loop:scheduleIn(0.25, discardWeather, pid) end
 end
 
 function Dashboard:checkWeather()
@@ -370,7 +318,7 @@ function Dashboard:checkWeather()
     if not job then return end
     local done, result = WeatherJob.take(job.pid)
     if not done and time.now() < job.deadline then
-        UIManager:scheduleIn(0.25, self._check_weather)
+        Loop:scheduleIn(0.25, self._check_weather)
         return
     end
     self.weather_job = nil
@@ -385,30 +333,6 @@ function Dashboard:checkWeather()
     self:finishWeather(job, result)
     Bench.mark(self.wake_sample, "weather_redraw")
     self:finishWake()
-end
-
--- Battery mode switches Wi-Fi off between weather fetches (it otherwise reassociates at every minute wake).
--- Only Wi-Fi we switched off ourselves is switched back on.
-function Dashboard:setWifi(on)
-    if not Device:isKindle() then return end
-    if on and self.wifi_off then
-        if setPowerProperty("cmd", "wirelessEnable", 1) then self.wifi_off = nil end
-    elseif not on and not self.wifi_off then
-        if getPowerProperty("cmd", "wirelessEnable") == "1" and setPowerProperty("cmd", "wirelessEnable", 0) then
-            self.wifi_off = true
-        end
-    end
-end
-
-local function readFile(path)
-    local f = io.open(path, "r")
-    if not f then return nil end
-    local v = f:read("*l"); f:close()
-    return v
-end
-
-function Dashboard:onExternalPower()
-    return readFile("/sys/class/power_supply/bd71827_ac/online") == "1"
 end
 
 function Dashboard:batteryLevel()
@@ -426,7 +350,7 @@ local POWER_HEADER = "time,event,pct,charge_mAh,mV,ac,temp_C,wall_s,awake_s,wake
 local function rawCoulombCounter()
     local f = io.open(BAT .. "registers", "r")
     if not f then return "" end
-    local regs = f:read("*a"); f:close()
+    local regs = f:read("*a") or ""; f:close()
     local v = 0
     for a = 0x79, 0x7C do
         local byte = regs:match(string.format("%%[0x%02X%%] = (%%x%%x)", a))
@@ -467,72 +391,58 @@ local METRICS_HEADER = "time,event,metric,n,sum,max\n"
 function Dashboard:resetPowerStats()
     local own, busy, total = cpuTicks()
     self.pw = { t = os.time(), mono = time.now(), wakes = 0, early = 0, fetches = 0, fails = 0, wifi = 0,
-        ac = self.pw and self.pw.ac, stats = {}, cpu = { own, busy, total } }
+        stats = {}, cpu = { own, busy, total } }
 end
 
 function Dashboard:logMetrics(stamp, event)
     local pw = self.pw
     local own, busy, total = cpuTicks()
-    Bench.add(pw.stats, "cpu.koreader", (own - pw.cpu[1]) * 10)
+    Bench.add(pw.stats, "cpu.walldash", (own - pw.cpu[1]) * 10)
     Bench.add(pw.stats, "cpu.system_busy", (busy - pw.cpu[2]) * 10)
     Bench.add(pw.stats, "cpu.system_total", (total - pw.cpu[3]) * 10)
-    local f = io.open(METRICS_LOG, "a")
-    if not f then return end
-    if f:seek("end") == 0 then f:write(METRICS_HEADER) end
-    local keys = {}
+    local keys, lines = {}, {}
     for k in pairs(pw.stats) do keys[#keys + 1] = k end
     table.sort(keys)
     for _, k in ipairs(keys) do
         local v = pw.stats[k]
-        f:write(string.format("%s,%s,%s,%d,%.1f,%.1f\n", stamp, event, k, v.n, v.sum, v.max))
+        lines[#lines + 1] = string.format("%s,%s,%s,%d,%.1f,%.1f\n", stamp, event, k, v.n, v.sum, v.max)
     end
-    f:close()
+    return Log.append(METRICS_LOG, METRICS_LOG_LIMIT, table.concat(lines), METRICS_HEADER)
+end
+
+local function logStorageAvailable()
+    local pipe = io.popen("stat -f -c '%a %S' /mnt/us 2>/dev/null")
+    if not pipe then return true end
+    local blocks, block_size = pipe:read("*n", "*n")
+    pipe:close()
+    return not (blocks and block_size) or blocks * block_size >= LOG_FREE_RESERVE
 end
 
 function Dashboard:logPower(event)
     if not Device:isKindle() then return end
     local pw = self.pw
-    local f = io.open(POWER_LOG, "a+")   -- a+: read the header, writes still append
-    if f then
-        if f:seek("end") == 0 then
-            f:write(POWER_HEADER)
-        else   -- older column layout: keep it as .old and start a new file
-            f:seek("set")
-            if (f:read("*l") or "") .. "\n" ~= POWER_HEADER then
-                f:close()
-                os.rename(POWER_LOG, POWER_LOG .. ".old")
-                f = io.open(POWER_LOG, "a")
-                if not f then return self:resetPowerStats() end
-                f:write(POWER_HEADER)
-            else
-                f:seek("end")
-            end
-        end
+    local saved, err
+    if logStorageAvailable() then
         local stamp = os.date("!%Y-%m-%d %H:%M", self:localNow())
         local num = function(name, div) local v = tonumber(readFile(BAT .. name) or ""); return v and v / div or "" end
-        f:write(string.format("%s,%s,%s,%s,%s,%d,%s,%d,%.1f,%d,%d,%d,%d,%.1f,%s\n",
+        local row = string.format("%s,%s,%s,%s,%s,%d,%s,%d,%.1f,%d,%d,%d,%d,%.1f,%s\n",
             stamp, event, readFile(BAT .. "capacity") or "",
-            num("charge_now", 1000), num("voltage_now", 1000), self:onExternalPower() and 1 or 0, readFile(BAT .. "temp") or "",
+            num("charge_now", 1000), num("voltage_now", 1000), Power:external() and 1 or 0, readFile(BAT .. "temp") or "",
             os.time() - pw.t, time.to_number(time.since(pw.mono)), pw.wakes, pw.early, pw.fetches, pw.fails, pw.wifi,
-            rawCoulombCounter()))
-        f:close()
-        self:logMetrics(stamp, event)
+            rawCoulombCounter())
+        saved, err = Log.append(POWER_LOG, POWER_LOG_LIMIT, row, POWER_HEADER)
+        if saved then saved, err = self:logMetrics(stamp, event) end
+    else
+        err = "low free space on /mnt/us"
     end
+    if not saved and not self.power_log_failed then
+        logger.warn("deskdash: power logging paused", err)
+    end
+    self.power_log_failed = not saved
     self:resetPowerStats()
 end
 
 -- Called every minute: a row on the hour, and whenever the charger is plugged in / pulled out.
-function Dashboard:powerTick()
-    local ac = self:onExternalPower()
-    if ac ~= self.pw.ac then
-        self.pw.ac = ac
-        self.suspend_failures = nil
-        self:logPower(ac and "plug" or "unplug")
-    elseif os.date("!%M", self:localNow()) == "00" then
-        self:logPower("hour")
-    end
-end
-
 -- Match the forecast's local clock fields. Use os.time() for elapsed time and UTC timestamps.
 function Dashboard:localNow()
     local now = os.time()
@@ -573,6 +483,7 @@ local SETTING_ROWS = {
     { key = "units", label = "Units", options = { { "°C", "metric" }, { "°F", "imperial" } } },
     { key = "landscape", label = "Orientation", options = { { "Portrait", false }, { "Landscape", true } } },
     { key = "invert_colors", label = "Invert colors", options = { { "Off", false }, { "On", true } } },
+    { key = "battery_mode", label = "Battery mode", options = { { "Off", false }, { "On", true } } },
 }
 local PANEL_W, PANEL_TOP, SETTING_ROW_H = 760, 90, 92
 local SETTING_LABEL_W, SETTING_CHOICE_W = 290, 210
@@ -582,7 +493,9 @@ local PANEL_H = PANEL_CONTENT_H + 34
 local FOOTER_H, FOOTER_BOTTOM, GEAR_W, GEAR_RIGHT = 88, 26, 100, 20
 
 function Dashboard:settingsPanel()
-    local rows = VerticalGroup:new{ align = "center", box(PANEL_CONTENT_W, PANEL_TOP, txt(self:tr("Settings"), BOLD, 44)) }
+    local title = self.settings_save_failed and "Could not save settings" or "Settings"
+    local rows = VerticalGroup:new{ align = "center",
+        box(PANEL_CONTENT_W, PANEL_TOP, txt(self:tr(title), BOLD, 44, BLACK, PANEL_CONTENT_W)) }
     for _, row in ipairs(SETTING_ROWS) do
         local controls = HorizontalGroup:new{ align = "center",
             box(SETTING_LABEL_W, SETTING_ROW_H, txt(self:tr(row.label), BOLD, 30), "left") }
@@ -610,9 +523,15 @@ function Dashboard:onSettingsTap(pos)
     if row and x >= 0 and x < 2 * SETTING_CHOICE_W then
         local key, value = row.key, row.options[1 + math.floor(x / SETTING_CHOICE_W)][2]
         if self.settings[key] ~= value then
+            local saved, err = Settings:change(key, value)
+            if not saved then
+                self.settings_save_failed = true
+                logger.warn("deskdash: could not save settings", err)
+                self:redraw("ui")
+                return
+            end
+            self.settings_save_failed = nil
             self.settings[key] = value
-            G_reader_settings:saveSetting("deskdash_" .. key, value)
-            G_reader_settings:flush()
             if key == "landscape" then
                 self.show_settings = nil
                 self:applyOrientation()
@@ -752,7 +671,7 @@ function Dashboard:pageNow()
         local hi = is_today and daily.temperature_2m_max[day_index]
         local lo = is_today and daily.temperature_2m_min[day_index]
         table.insert(weather, txt(self:tr("H") .. " " .. deg(hi) .. "    " .. self:tr("L") .. " " .. deg(lo), BOLD, wide and 48 or 80))
-    elseif self.next_fetch_at == math.huge then
+    elseif self.schedule.weather_at == math.huge then
         table.insert(weather, txt(self:tr("Loading weather…"), BOLD, 56, GRAY))
     else
         table.insert(weather, txt(self:tr("Weather unavailable"), BOLD, 56, GRAY))
@@ -1132,7 +1051,7 @@ end
 function Dashboard:badgeLevel()
     local pct = self.demo and 15 or (Device:isKindle() and self:batteryLevel())
     if not pct then return nil end
-    local low = self.demo or (pct <= LOW_BATTERY and not self:onExternalPower())
+    local low = self.demo or (pct <= LOW_BATTERY and not Power:external())
     if low or self.page ~= 1 then return pct, low end
 end
 
@@ -1187,6 +1106,12 @@ function Dashboard:rebuild()
     if self.page ~= 1 then table.insert(page, self:footer()) end
     local badge = self:batteryBadge()
     if badge then table.insert(page, badge) end
+    self.clock_suspend_warning = self.schedule:hasSuspendWarning()
+    if self.page == 1 and self.clock_suspend_warning then
+        local warning = txt(self:tr("Sleep failed · retrying"), BOLD, 34, GRAY)
+        warning.overlap_offset = { self.W - warning:getSize().w - 40, self.H - 96 }
+        table.insert(page, warning)
+    end
     if self.show_settings then table.insert(page, self:settingsPanel()) end
     self[1] = FrameContainer:new{
         width = self.W, height = self.H, background = WHITE, bordersize = 0, padding = 0, margin = 0, page,
@@ -1200,8 +1125,9 @@ end
 -- Hour changes also cover date, AM/PM and daily forecast rollover.
 function Dashboard:repaintMinutes(t, mode)
     if not self.clock_digits or not self.page_ok or self.show_settings
-        or self.clock_hour ~= math.floor(t / 3600) or UIManager:getTopmostVisibleWidget() ~= self
-        or self:badgeLevel() ~= self.badge_pct then return false end
+        or self.clock_hour ~= math.floor(t / 3600) or Loop.dashboard ~= self
+        or self:badgeLevel() ~= self.badge_pct
+        or self.clock_suspend_warning ~= self.schedule:hasSuspendWarning() then return false end
     local alert, precip = self:homeNotices(t)
     local fresh = self.obs and os.time() - self.obs.t < OBS_MAX_AGE
     if alert ~= self.clock_alert or precip ~= self.clock_precip or fresh ~= self.clock_obs_fresh then return false end
@@ -1220,7 +1146,7 @@ function Dashboard:repaintMinutes(t, mode)
             Screen.bb:paintRect(digit.x, digit.y, size.w, h, WHITE)
             TextWidget.paintTo(digit, bb, 0, 0)
             if self.settings.invert_colors then Screen.bb:invertRect(digit.x, digit.y, size.w, h) end
-            UIManager:setDirty(nil, mode, Geom:new{ x = digit.x, y = digit.y, w = size.w, h = h })
+            Loop:setDirty(nil, mode, Geom:new{ x = digit.x, y = digit.y, w = size.w, h = h })
             Bench.add(self.pw.stats, "clock.digit", 1)
         end
     end
@@ -1229,7 +1155,7 @@ end
 
 function Dashboard:redraw(mode)
     self:rebuild()
-    UIManager:setDirty(self, mode or "ui")
+    Loop:setDirty(self, mode or "ui")
 end
 
 function Dashboard:showPage(page)
@@ -1240,8 +1166,7 @@ function Dashboard:showPage(page)
 end
 
 function Dashboard:scheduleTick()
-    local sec = tonumber(os.date("%S"))
-    UIManager:scheduleIn(60 - sec + 0.3, self._tick)
+    Loop:scheduleIn(Schedule.clockDelay(os.time()), self._tick)
 end
 
 function Dashboard:onTick()
@@ -1250,13 +1175,15 @@ function Dashboard:onTick()
         Bench.add(self.pw.stats, "resume.to_tick", time.to_ms(time.now() - self.resumed_at))
         self.resumed_at = nil
     end
-    self:powerTick()
-    local return_home = self.page ~= 1 and os.time() - self.last_touch >= IDLE_RETURN
+    local wall, now = os.time(), self:localNow()
+    local ac = Power:external()
+    local log_event = self.schedule:powerTick(ac, wall, now)
+    if log_event then self:logPower(log_event) end
+    local return_home = self.schedule:returnHome(self.page, wall)
     if return_home then
         self.page, self.show_settings = 1, nil
     end
-    local now = self:localNow()
-    if not Weather.isNight(now, NIGHT) and os.time() >= self.next_fetch_at then self:refreshWeather() end
+    if self.schedule:weatherDue(wall, now) then self:refreshWeather() end
     Bench.mark(sample, "tick_and_weather")
     -- On battery the minute repaint uses "fast" (DU, ~260 ms) instead of "ui" (AUTO -> GC16 for anti-aliased
     -- digits, ~450 ms): only changed pixels are driven, so static gray text keeps its levels; the new digits lose
@@ -1267,7 +1194,7 @@ function Dashboard:onTick()
     Bench.add(self.pw.stats, "refresh." .. mode, 1)
     -- The stock UI can write a charging icon into our framebuffer on external power.
     -- Keep its regular page repaint; a weather tick already repaints when the worker finishes.
-    local local_clock = not self.pw.ac or self.weather_job
+    local local_clock = not ac or self.weather_job
     if flash or return_home or not local_clock or not self:repaintMinutes(now, mode) then self:redraw(mode) end
     self:scheduleTick()
     self.wake_sample = sample
@@ -1279,9 +1206,9 @@ end
 function Dashboard:finishWake()
     if not self:canSleep() then
         self.wake_sample = nil
-        self:restore()   -- staying awake (e.g. charger plugged in): undo the battery-mode light/Wi-Fi off
+        Power:restore()   -- staying awake (e.g. charger plugged in): undo the battery-mode light/Wi-Fi off
     elseif not self.weather_job then
-        UIManager:nextTick(self._sleep)
+        Loop:nextTick(self._sleep)
     end
 end
 
@@ -1295,124 +1222,73 @@ local function exists(path)
     return f ~= nil
 end
 
-function Dashboard:canSleep()
-    if not (self.settings.battery_mode and Device:isKindle()) then return false end
-    if self.force_sleep then return true end   -- `sleep` command: one real cycle, even plugged in or with the dev flag
-    return self.page == 1 and not exists(STAY_AWAKE_FLAG)
-        and os.time() - self.last_touch >= AWAKE_AFTER_INPUT and not self:onExternalPower()
+function Dashboard:canSleep(ac, keep_awake)
+    if ac == nil then ac = self.schedule.ac end
+    if keep_awake == nil then keep_awake = exists(STAY_AWAKE_FLAG) end
+    return self.schedule:canSleep(self.settings.battery_mode and Device:isKindle(), self.page,
+        os.time(), time.to_number(time.now()), ac, self.force_sleep, keep_awake)
 end
 
--- Suspend to RAM until the next minute. KOReader's timers use a clock that stops while suspended,
+-- Suspend to RAM until the next minute. The loop uses a clock that stops while suspended,
 -- so the pending tick is replaced by a direct call after waking.
 function Dashboard:sleepUntilNextMinute()
     local sample = self.wake_sample
     self.wake_sample = nil
-    if self.weather_job or not self:canSleep() then return end
-    local secs = Weather.secondsToNextWake(self:localNow(), NIGHT)   -- next minute, or next 10 minutes at night
-    -- A forced cycle with the dev flag (benchmarks) sleeps only 6 s, so samples don't wait for the minute.
-    if self.force_sleep and exists(STAY_AWAKE_FLAG) then secs = 6 end
+    local was_on_ac, keep_awake = Power:external(), exists(STAY_AWAKE_FLAG)
+    if self.weather_job or not self:canSleep(was_on_ac, keep_awake) then return end
+    local secs = Schedule.sleepDelay(self:localNow(), self.force_sleep and keep_awake)
     self.force_sleep = nil
-    if secs < 5 then return end   -- too close to the minute; the regular tick handles it
-    UIManager:unschedule(self._tick)
+    if not secs then return end   -- too close to the minute; the regular tick handles it
+    Loop:unschedule(self._tick)
     -- Paint now and let the e-ink refresh finish (an interrupted refresh leaves ghosting).
-    UIManager:forceRePaint()
+    Loop:forceRePaint()
     Bench.mark(sample, "submit")
-    UIManager:waitForVSync()
+    Loop:waitForVSync()
     Bench.mark(sample, "epdc_wait")
-    -- The frontlight comes back on at every resume, so switch it off while in battery mode;
-    -- it (and Wi-Fi) are turned back on only when staying awake (power button, charger).
-    if not exists(STAY_AWAKE_FLAG) then self:setWifi(false) end   -- dev flag: keep SSH between forced cycles
-    local powerd = Device:hasFrontlight() and Device.powerd
-    if powerd and powerd:isFrontlightOn() then
-        powerd:turnOffFrontlight()
-        self.light_off = true
-    end
-    -- KOReader's Kindle powerd defers the hardware write to a later UI tick, which doesn't come before rtcwake,
-    -- and its idea of the light can drift from the hardware. Make sure the LED is really off while asleep.
-    for _, fl in ipairs(powerd and powerd.fl_intensity_files or {}) do
-        if tonumber(readFile(fl) or "0") ~= 0 then
-            local f = io.open(fl, "w")
-            if f then f:write("0"); f:close() end
-        end
-    end
+    Power:prepareSleep(keep_awake)
     Bench.mark(sample, "radios")
-    -- The PW4 kernel synchronizes filesystems on suspend entry.
-    -- Touch stays locked (gt9xx asleep, powered off) across minute wakes: it can't wake the device and nobody
-    -- can use it in a 2 s wake, and each lock/unlock costs ~60/150 ms of driver sleeps (gt9xx.c). restore()
-    -- unlocks it whenever the dashboard stays awake. Locked also measured ~0.5 mA lower in suspend.
-    self:setTouch(false)
-    -- time.now() is monotonic (stops while suspended), so suspend_resume_awake is only the awake part of rtcwake.
-    local was_on_ac = self.pw.ac
-    local wall_start, awake_start = os.time(), time.now()
-    local rc = os.execute(string.format("rtcwake -d %s -m mem -s %d >/dev/null 2>%s", RTC, secs, RTC_ERROR))
-    local elapsed = os.time() - wall_start
-    local early = secs - elapsed
-    local slept = elapsed - time.to_number(time.since(awake_start))
+    -- Leave touch locked across minute wakes. Interactive wakes restore it.
+    Power:setTouch(false)
+    local ok, early, slept = Power:suspend(secs, was_on_ac)
     Bench.mark(sample, "suspend_resume_awake")
     Bench.finish(sample, self.pw.stats)
     self.resumed_at = time.now()
-    -- A successful return can still mean an immediate kernel wake. Allow for the wall clock's one-second resolution.
-    local failed = not commandOK(rc)
-    if failed or (early > 2 and slept < 1 and was_on_ac == self:onExternalPower()) then
+    local response, warn = self.schedule:suspendFinished(ok, early, slept,
+        Power:external(), time.to_number(self.resumed_at), was_on_ac)
+    if response == "failed" then
         Bench.add(self.pw.stats, "suspend.failed", 1)
-        self.suspend_failures = (self.suspend_failures or 0) + 1
-        if failed then
-            logger.warn("deskdash: rtcwake failed", rc, readFile(RTC_ERROR) or "")
-        else
-            logger.warn("deskdash: rtcwake returned without sustained sleep")
-        end
-        self:setTouch(true)
-        if self.suspend_failures >= SUSPEND_FAILURE_LIMIT then
-            logger.warn("deskdash: closing dashboard after repeated suspend failures")
-            self.power_failed = true
-            self:onClose()
-        else
-            self:scheduleTick()
-        end
+        if ok then logger.warn("deskdash: rtcwake returned without sustained sleep") end
+        Power:restore()
+        if warn then self:redraw("ui") end
+        self:scheduleTick()
         return
     end
-    self.suspend_failures = nil
     self.pw.wakes = self.pw.wakes + 1
-    if early > 2 then
+    if response == "early" then
         self.pw.early = self.pw.early + 1
         -- Woken before the alarm (e.g. power button or USB) -> stay interactive for a while.
         logger.info("deskdash: woke", early, "s early")
-        self:restore()
-        self.last_touch = os.time()
+        Power:restore()
+        self.schedule:touch(os.time())
         self:scheduleTick()
     else
-        UIManager:nextTick(self._tick)
+        Loop:nextTick(self._tick)
     end
-end
-
--- /proc/touch: "lock" puts the gt9xx to sleep and cuts its power, "unlock" resets and wakes it.
-function Dashboard:setTouch(on)
-    if not Device:isKindle() or (not on) == (self.touch_locked or false) then return end
-    local f = io.open("/proc/touch", "w")
-    if not f then return end
-    local written = f:write(on and "unlock" or "lock")
-    local closed = f:close()
-    if written and closed then self.touch_locked = not on or nil end
-end
-
-function Dashboard:restore()
-    self:setTouch(true)
-    if self.light_off then
-        self.light_off = nil
-        Device.powerd:turnOnFrontlight()
-    end
-    self:setWifi(true)
 end
 
 function Dashboard:onSwipe(_, ges)
-    self.last_touch = os.time()
-    self.suspend_failures = nil
+    self.schedule:touch(os.time())
     if self.show_settings then return true end
     local dir = ges.direction
     if dir == "west" or dir == "east" then
         self:showPage((self.page - 1 + (dir == "west" and 1 or -1)) % PAGES + 1)
     end
     return true
+end
+
+function Dashboard:onPowerButton()
+    self.schedule:touch(os.time())
+    Power:restore()
 end
 
 function Dashboard:onHold()
@@ -1426,8 +1302,7 @@ function Dashboard:onHold()
 end
 
 function Dashboard:onTap(_, ges)
-    self.last_touch = os.time()
-    self.suspend_failures = nil
+    self.schedule:touch(os.time())
     local pos = ges and ges.pos
     if pos and self.show_settings then
         self:onSettingsTap(pos)
@@ -1444,17 +1319,17 @@ function Dashboard:onTap(_, ges)
 end
 
 function Dashboard:onClose()
-    UIManager:close(self, "full")
+    Loop:close(self)
     return true
 end
 
 function Dashboard:onCloseWidget()
-    UIManager:unschedule(self._tick)
-    UIManager:unschedule(self._poll)
-    UIManager:unschedule(self._sleep)
-    UIManager:unschedule(self._ready)
-    UIManager:unschedule(self._initial_fetch)
-    UIManager:unschedule(self._check_weather)
+    Loop:unschedule(self._tick)
+    Loop:unschedule(self._poll)
+    Loop:unschedule(self._sleep)
+    Loop:unschedule(self._ready)
+    Loop:unschedule(self._initial_fetch)
+    Loop:unschedule(self._check_weather)
     local job = self.weather_job
     if job then
         self.weather_job = nil
@@ -1463,12 +1338,10 @@ function Dashboard:onCloseWidget()
         if job.ack then writeCommandAck(job.ack, false) end
     end
     self:logPower("close")
-    self:restore()
+    Power:restore()
     os.remove(ROTATION_FILE)
     if Screen:getRotationMode() ~= self.previous_rotation then Screen:setRotationMode(self.previous_rotation) end
-    if Device:isKindle() then setPowerProperty("powerd", "preventScreenSaver", 0) end
-    self.on_closed(self)
-    if self.after_close then UIManager:nextTick(self.after_close, UIManager) end
+    Power:setScreenSaverBlocked(false)
 end
 
 return Dashboard

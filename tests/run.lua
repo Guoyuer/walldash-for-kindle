@@ -1,13 +1,14 @@
 -- Offline tests for the dashboard's weather, chart, and device selection logic.
--- Run from the repo root: luajit tests/run.lua  (PC), or on the Kindle inside /mnt/us/koreader (real logger/rapidjson).
+-- Run from the repo root with LuaJIT.
 -- tools/check.sh runs this before every deploy.
-local plugin_dir = arg and arg[1] or "deskdash.koplugin"
-package.path = plugin_dir .. "/?.lua;" .. package.path
+local app_dir = "standalone"
+package.path = app_dir .. "/?.lua;" .. package.path
 if not pcall(require, "logger") then   -- not inside KOReader: stub what the module needs
     package.preload.logger = function() return { info = print, warn = print, err = print, dbg = function() end } end
     package.preload.json = function() return { decode = function() error("no json on this host") end } end
 end
 local W = require("deskdash_weather")
+local Schedule = require("schedule")
 
 local failed, passed = 0, 0
 local function eq(name, got, want)
@@ -15,14 +16,6 @@ local function eq(name, got, want)
     else failed = failed + 1; print(string.format("FAIL %s: got %s, want %s", name, tostring(got), tostring(want))) end
 end
 local hm = function(t) return os.date("!%H:%M", t) end
-
--- Unsupported devices must return before loading UI or touching Kindle power settings.
-do
-    local device = package.loaded.device
-    package.loaded.device = { model = "KindlePaperWhite5", isSDL = function() return false end }
-    eq("other Kindle models do not load the plugin", dofile(plugin_dir .. "/main.lua").disabled, true)
-    package.loaded.device = device
-end
 
 -- Exercise station discovery without making network requests.
 do
@@ -138,25 +131,48 @@ eq("full moon name", name, "Full Moon"); eq("full moon lit", lit > 0.98, true)
 eq("moon icon is 3 bytes", #select(3, W.moon(os.time())), 3)
 
 -- night schedule (2:00-5:00, every 10 min)
-local N = { from = 2, to = 5, step = 10 }
 local at = function(hhmmss) return W.parseWallTime("2026-11-05T" .. hhmmss:sub(1, 5)) + tonumber(hhmmss:sub(7, 8)) end
-eq("day: next minute", W.secondsToNextWake(at("13:20:15"), N), 45)
-eq("01:59 -> 02:00", W.secondsToNextWake(at("01:59:30"), N), 30)
-eq("02:00 -> 02:10", W.secondsToNextWake(at("02:00:01"), N), 599)
-eq("02:13 -> 02:20", W.secondsToNextWake(at("02:13:20"), N), 400)
-eq("04:50 -> 05:00", W.secondsToNextWake(at("04:50:02"), N), 598)
-eq("05:00 -> 05:01", W.secondsToNextWake(at("05:00:02"), N), 58)
-eq("night 03:00", W.isNight(at("03:00:00"), N), true)
-eq("not night 05:00", W.isNight(at("05:00:00"), N), false)
-eq("not night 01:59", W.isNight(at("01:59:59"), N), false)
+eq("day: next minute", Schedule.sleepDelay(at("13:20:15")), 45)
+eq("01:59 -> 02:00", Schedule.sleepDelay(at("01:59:30")), 30)
+eq("02:00 -> 02:10", Schedule.sleepDelay(at("02:00:01")), 599)
+eq("02:13 -> 02:20", Schedule.sleepDelay(at("02:13:20")), 400)
+eq("04:50 -> 05:00", Schedule.sleepDelay(at("04:50:02")), 598)
+eq("05:00 -> 05:01", Schedule.sleepDelay(at("05:00:02")), 58)
+eq("night 03:00", Schedule.isNight(at("03:00:00")), true)
+eq("not night 05:00", Schedule.isNight(at("05:00:00")), false)
+eq("not night 01:59", Schedule.isNight(at("01:59:59")), false)
 
 -- weather slots (step, offset minutes, gap seconds)
-eq("battery slot :33", W.secondsToSlot(at("13:20:15"), 30, 3, 300), 12 * 60 + 45)
-eq("fetch at :03 -> :33", W.secondsToSlot(at("13:03:15"), 30, 3, 300), 29 * 60 + 45)
-eq("manual :31 skips :33", W.secondsToSlot(at("13:31:00"), 30, 3, 300), 32 * 60)
-eq("plugged slot :18", W.secondsToSlot(at("13:03:10"), 15, 3, 300), 14 * 60 + 50)
-eq("hourly battery slot :03", W.secondsToSlot(at("13:03:15"), 60, 3, 300), 59 * 60 + 45)
-eq("slot crosses midnight", os.date("!%H:%M", at("23:50:00") + W.secondsToSlot(at("23:50:00"), 30, 3, 300)), "00:03")
+eq("battery slot :33", Schedule.weatherSlot(at("13:20:15"), 30, 3, 300), 12 * 60 + 45)
+eq("fetch at :03 -> :33", Schedule.weatherSlot(at("13:03:15"), 30, 3, 300), 29 * 60 + 45)
+eq("manual :31 skips :33", Schedule.weatherSlot(at("13:31:00"), 30, 3, 300), 32 * 60)
+eq("plugged slot :18", Schedule.weatherSlot(at("13:03:10"), 15, 3, 300), 14 * 60 + 50)
+eq("hourly battery slot :03", Schedule.weatherSlot(at("13:03:15"), 60, 3, 300), 59 * 60 + 45)
+eq("slot crosses midnight", os.date("!%H:%M", at("23:50:00") + Schedule.weatherSlot(at("23:50:00"), 30, 3, 300)), "00:03")
+do
+    local schedule = Schedule.new(false, at("13:03:00"))
+    local fetched = at("13:03:15")
+    schedule:weatherFinished(fetched, fetched, true, false)
+    eq("battery forecast initially waits for the next hour", schedule.weather_at, at("14:03:00"))
+    local plugged = at("13:16:00")
+    eq("plugging in emits the power transition", schedule:powerTick(true, plugged, plugged), "plug")
+    eq("plugging in advances a stale hourly deadline", schedule.weather_at, at("13:18:00"))
+    local unplugged = at("13:17:00")
+    eq("unplugging emits the power transition", schedule:powerTick(false, unplugged, unplugged), "unplug")
+    eq("unplugging reschedules to the hourly forecast", schedule.weather_at, at("14:03:00"))
+    local failed = at("13:20:00")
+    schedule:weatherFinished(failed, failed, false, false)
+    eq("forecast failure schedules a retry", schedule.weather_at, failed + 60)
+    schedule:powerTick(true, failed + 10, failed + 10)
+    eq("charging preserves an active retry deadline", schedule.weather_at, failed + 60)
+    eq("forecast stays deferred during quiet hours", schedule:weatherDue(failed + 60, at("03:00:00")), false)
+    eq("overdue forecast runs when quiet hours end", schedule:weatherDue(failed + 60, at("05:00:00")), true)
+    local midnight = at("23:59:59") + 1
+    eq("midnight schedules a power sample", schedule:powerTick(true, midnight, midnight), "hour")
+    eq("more than one tick at midnight produces one power sample", schedule:powerTick(true, midnight+1, midnight+1), nil)
+    eq("imminent minute boundary does not arm RTC", Schedule.sleepDelay(at("13:20:58")), nil)
+    eq("interactive page returns to clock after two minutes", schedule:returnHome(2, at("13:05:00")), true)
+end
 eq("missing forecast body", select(2, W.parseForecast(nil)), "no response")
 eq("missing alerts body", W.parseAlerts(nil), nil)
 eq("missing AQI body", W.parseAirQuality(nil), nil)
@@ -277,6 +293,234 @@ eq("compass N", W.compass(359), "N"); eq("compass SW", W.compass(225), "SW"); eq
 eq("uv high", W.uvLevel(7), "High")
 eq("unknown weather code", (W.describe(1234, true)), "—")
 eq("night icon", select(2, W.describe(0, false)) ~= select(2, W.describe(0, true)), true)
+
+-- Use the real module entry points with lightweight stand-ins for KOReader and the device.
+local function loadWithStubs(name, modules, globals)
+    globals.require = function(module) return modules[module] or require(module) end
+    return setfenv(assert(loadfile(app_dir .. "/" .. name .. ".lua")), setmetatable(globals, { __index = _G }))()
+end
+
+do
+    local files = { "deskdash_weather.101", "deskdash_weather.101.http.4", "deskdash_weather.102",
+        "deskdash_weather.103.http.1", "deskdash_weather.104", "deskdash_weather.105", "deskdash_weather.999.http.5",
+        "deskdash_weather.999.extra", "fontlist" }
+    local removed, errno = {}, 0
+    local library = { EPERM = 1, kill = function(pid)
+        errno = pid == 104 and 1 or 3
+        return (pid == 102 or pid == -103) and 0 or -1
+    end }
+    loadWithStubs("deskdash_weather_job", {
+        ffi = { os = "Linux", C = library, errno = function() return errno end },
+        ["ffi/util"] = {},
+        ["libs/libkoreader-lfs"] = {
+            dir = function()
+                local index = 0
+                return function() index = index + 1; return files[index] end
+            end,
+            symlinkattributes = function(path) return path:match("%.105$") and "link" or "file" end,
+        },
+        ["ui/time"] = {},
+        deskdash_benchmark = {},
+        deskdash_weather = W,
+    }, { os = { remove = function(path) table.insert(removed, path) end } })
+    eq("weather startup removes only orphaned result and download files", table.concat(removed, ","),
+        "../cache/deskdash_weather.101,../cache/deskdash_weather.101.http.4")
+end
+
+do
+    local function nop() end
+    local function identity(value) return value end
+    local clock, wall, rtc_result, rtc_elapsed = 0, 1000, 1, 0
+    local touched, wifi, brightness = true, true, 18
+    local ignore_first_dim = true
+    local trace, kernel_log = "0", {}
+    local paints, ticks, closed = 0, 0, 0
+    local ac = false
+    local widget = { extend = function(_, definition) return definition end }
+    local modules = setmetatable({
+        device = { screen = { scaleBySize = function(_, n) return n end }, isKindle = function() return true end },
+        ["ffi/blitbuffer"] = { Color8 = identity },
+        loop = { unschedule = nop, forceRePaint = nop, waitForVSync = nop, nextTick = nop },
+        ["ui/time"] = { now = function() return clock end, since = function(t) return clock - t end, s = identity,
+            to_number = identity },
+        logger = { warn = nop },
+        deskdash_weather = W,
+        deskdash_benchmark = { mark = nop, finish = nop, add = nop },
+        deskdash_weather_job = {},
+    }, { __index = function(_, name) if name:match("^ui/") then return widget end end })
+    local simulated = {
+        io = {
+            open = function(path, mode)
+                if path == "/sys/power/pm_print_times" then
+                    return { read = function() return trace end, write = function(_, value) trace = value; return true end,
+                        close = function() return true end }
+                elseif path == "/sys/class/power_supply/bd71827_ac/online" then
+                    return { read = function() return ac and "1" or "0" end, close = nop }
+                elseif path == "/sys/class/backlight/bl/brightness" then
+                    return { read = function() return tostring(brightness) end, write = function(_, value)
+                        if ignore_first_dim and value == 0 then
+                            ignore_first_dim = false
+                        else
+                            brightness = value
+                        end
+                        return true
+                    end, close = function() return true end }
+                elseif path == "/proc/touch" and mode == "w" then
+                    return { write = function(_, value) touched = value == "unlock"; return true end,
+                        close = function() return true end }
+                elseif path == "/dev/kmsg" and mode == "w" then
+                    return { write = function(_, line) table.insert(kernel_log, line); return true end,
+                        close = function() return true end }
+                end
+            end,
+            popen = function()
+                return { read = function() return wifi and "1" or "0" end, close = nop }
+            end,
+        },
+        os = { time = function() return wall end, execute = function(command)
+            if command:match("^rtcwake") then
+                assert(trace == "1", "driver tracing must be enabled at the suspend boundary")
+                assert(brightness == 0, "driver readback must confirm the frontlight is off before suspend")
+                wall = wall + rtc_elapsed
+                return rtc_result
+            end
+            wifi = command:sub(-1) == "1"
+            return 0
+        end },
+    }
+    modules.pw4_power = loadWithStubs("pw4_power", modules, simulated)
+    local Dashboard = loadWithStubs("deskdash_dashboard", modules, simulated)
+    local dash = setmetatable({
+        settings = { battery_mode = true }, pw = { wakes = 0 }, page = 1, schedule = Schedule.new(false, 0),
+        localNow = function() return 30 end,
+        redraw = function() paints = paints + 1 end, scheduleTick = function() ticks = ticks + 1 end,
+        onClose = function() closed = closed + 1 end,
+    }, { __index = Dashboard })
+    for _, delay in ipairs{ 60, 120, 240, 480, 900, 900 } do
+        dash:sleepUntilNextMinute()
+        eq("suspend failure restores touch, Wi-Fi, and frontlight", touched and wifi and brightness == 18, true)
+        eq("suspend failure backs off", dash.schedule.suspend_retry_at - clock, delay)
+        eq("suspend failure bars immediate retry", dash:canSleep(), false)
+        clock = clock + delay
+    end
+    eq("suspend failures keep minute ticks running", ticks, 6)
+    eq("repeated suspend failures draw the warning once", paints, 1)
+    eq("repeated suspend failures keep WallDash open", closed, 0)
+    rtc_result, rtc_elapsed = 0, 30
+    dash:sleepUntilNextMinute()
+    eq("successful suspend clears retry deadline", dash.schedule.suspend_retry_at, nil)
+    eq("successful suspend clears failure warning", dash.schedule.suspend_failures, nil)
+    brightness = 5 -- The firmware can turn the frontlight back on at a different level on wake.
+    rtc_elapsed = 0
+    dash:sleepUntilNextMinute()
+    eq("immediate rtcwake return backs off even with a zero exit status", dash.schedule.suspend_retry_at - clock, 60)
+    eq("immediate wake restores touch, Wi-Fi, and the original frontlight level",
+        touched and wifi and brightness == 18, true)
+    eq("trace setting is restored after suspend returns", trace, "0")
+    eq("kernel begin marker includes the cycle and requested alarm",
+        kernel_log[1]:match("walldash: mem 1000 begin rtc=30s") ~= nil, true)
+    eq("kernel return marker records the same cycle and error status",
+        kernel_log[2]:match("walldash: mem 1000 return rc=1") ~= nil, true)
+end
+
+do
+    local Log = require("deskdash_log")
+    local path = os.tmpname()
+    local function read(name)
+        local file = assert(io.open(name, "rb"))
+        local data = file:read("*a")
+        file:close()
+        return data
+    end
+    local header = "label\n"
+    assert(Log.append(path, 12, "one\n", header))
+    assert(Log.append(path, 12, "two\n", header))
+    eq("log rotation starts with a clean header", read(path), "label\ntwo\n")
+    eq("log rotation retains the previous file", read(path .. ".1"), "label\none\n")
+    eq("an oversized log entry is dropped", Log.append(path, 12, "1234567\n", header), nil)
+    os.remove(path)
+    os.remove(path .. ".1")
+
+    local file = assert(io.open(path, "wb"))
+    file:write("older\n")
+    file:close()
+    assert(Log.append(path, 12, "new\n", header))
+    eq("log header migration preserves the old columns", read(path .. ".old"), "older\n")
+    os.remove(path)
+    os.remove(path .. ".old")
+end
+
+local standalone_settings = assert(loadfile("standalone/settings.lua"))
+do
+    local stage, replaced, removed, closed = nil, false, false, false
+    local settings = setfenv(standalone_settings, setmetatable({
+        arg = {},
+        loadfile = function() return function() return { deskdash_battery_mode = true } end end,
+        io = { open = function()
+            if stage == "open" then return nil, "disk full" end
+            return {
+                write = function() if stage == "write" then return nil, "disk full" end return true end,
+                close = function()
+                    closed = true
+                    if stage == "close" then return nil, "disk full" end
+                    return true
+                end,
+            }
+        end },
+        os = {
+            remove = function() removed = true end,
+            rename = function()
+                if stage == "rename" then return nil, "disk full" end
+                replaced = true
+                return true
+            end,
+        },
+    }, { __index = _G }))()
+    for _, fault in ipairs{"open", "write", "close", "rename"} do
+        stage, closed, removed = fault, false, false
+        local ok, saved, err = pcall(settings.flush, settings)
+        eq("settings return an error without throwing at " .. fault, ok and saved == nil and err, "disk full")
+        eq("failed " .. fault .. " preserves the previous config", replaced, false)
+        eq("failed " .. fault .. " cleans up open temporary files", closed == (fault ~= "open") and removed == closed, true)
+    end
+    stage = nil
+    eq("settings can be saved after space is restored", settings:flush() and replaced, true)
+end
+
+local standalone_input = assert(loadfile("standalone/input.lua"))
+do
+    local polls, errno, reads, closes, reconnects = 1, 11, 0, 0, 0
+    local fake = {
+        POLLIN = 1, POLLERR = 8, POLLHUP = 16, EINTR = 4, EAGAIN = 11,
+        poll = function() return polls end,
+        read = function() reads = reads + 1; return -1 end,
+        close = function() closes = closes + 1 end,
+    }
+    local stubs = {
+        ffi = { C = fake, sizeof = function() return 16 end, errno = function() return errno end },
+        ["ffi/posix_h"] = {}, ["ffi/linux_input_h"] = {}, ["libs/libkoreader-lfs"] = {}, ["ui/time"] = {},
+        logger = { warn = function() end },
+    }
+    local Input = setfenv(standalone_input, setmetatable({
+        require = function(name) return stubs[name] or require(name) end,
+    }, { __index = _G }))()
+    local fd = { fd = 10, revents = 17 }
+    local input = setmetatable({ count = 1, fds = { [0] = fd }, acquire = function(self)
+        reconnects = reconnects + 1
+        self.count = 1
+        return true
+    end }, Input)
+    input:poll(1000, {})
+    eq("POLLIN with POLLHUP closes and reacquires the input device", closes == 1 and reconnects == 1 and reads == 0, true)
+    polls, errno = -1, 4
+    input:poll(1000, {})
+    eq("interrupted input poll does not attempt another reconnect", reconnects, 1)
+    polls, errno = 1, 11
+    eq("a second consecutive hangup exits the UI", pcall(input.poll, input, 1000, {}), false)
+    fd.revents, input.count, input.reconnecting = 1, 1, nil
+    input:poll(1000, {})
+    eq("a drained non-blocking input does not reconnect", reads == 1 and reconnects == 1, true)
+end
 
 print(string.format("%d passed, %d failed", passed, failed))
 os.exit(failed == 0 and 0 or 1)

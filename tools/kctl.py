@@ -4,12 +4,14 @@
   python tools/kctl.py shot [out.png]
   python tools/kctl.py dash <next|prev|refresh|close|demo|page N> [out.png]
   python tools/kctl.py command <dashboard command>   # without a screenshot
+  python tools/kctl.py resume-logs                    # save PW4 crash and resume logs locally
   python tools/kctl.py push file ...        (repo-relative files -> same path under /mnt/us)
 """
 import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -37,7 +39,7 @@ FB = ("F=/sys/class/graphics/fb0; S=$(cat $F/stride); R=$(cat /tmp/deskdash_rota
 
 
 def dashboard_command(cmd):
-    if cmd in ("quit", "restart", "sleep"):
+    if cmd in ("quit", "sleep"):
         # These leave the dashboard or suspend the device, so send them one-way.
         return f"printf '%s\\n' {shlex.quote(cmd)} > /tmp/deskdash_cmd", False
     token = uuid.uuid4().hex
@@ -94,6 +96,27 @@ def push(files):
         print(f"pushed {f}")
 
 
+def resume_logs(inbox):
+    os.makedirs(inbox, exist_ok=True)
+    bundle = (
+        'cd / || exit 1; set --; for f in var/local/printklogs/00.log var/local/printklogs/01.log '
+        'mnt/us/walldash/run.log mnt/us/walldash/run.log.1; do '
+        '[ ! -f "$f" ] || set -- "$@" "$f"; done; [ "$#" -gt 0 ] && tar czf - "$@"'
+    )
+    rc, data = capture(bundle)
+    if rc:
+        sys.exit("could not collect saved resume logs")
+    out = tempfile.mkdtemp(prefix="resume-", dir=inbox)
+    with open(os.path.join(out, "saved-logs.tar.gz"), "wb") as file:
+        file.write(data)
+    rc, data = capture("(date; cat /proc/sys/kernel/random/boot_id; dmesg) | gzip -c")
+    if rc == 0:
+        with open(os.path.join(out, "current-kernel.log.gz"), "wb") as file:
+            file.write(data)
+    print(f"saved resume logs in {os.path.abspath(out)}")
+    return rc
+
+
 def main():
     a = sys.argv[1:]
     inbox = os.path.join(HERE, "inbox")
@@ -114,6 +137,8 @@ def main():
         shot(a[-1] if has_output else os.path.join(inbox, "dash.png"), before=remote)
     elif a[0] == "push":
         push(a[1:])
+    elif a[0] == "resume-logs":
+        sys.exit(resume_logs(inbox))
     else:
         print(__doc__)
 
