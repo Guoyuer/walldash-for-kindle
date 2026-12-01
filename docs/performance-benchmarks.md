@@ -34,3 +34,5 @@ The tools read the hourly power and timing logs from `/mnt/us/deskdash_power.csv
 The current estimate uses the BD71827 gauge's raw coulomb counter when available. Awake time comes from KOReader's monotonic clock and can include up to about a second of RTC rounding per wake. The runtime estimate uses a 1,503 mAh reference capacity, so measure your device's full discharge for a battery-life figure.
 
 In a November 2026 test on one PW4 with firmware 5.18.1, Wi-Fi off and touch unlocked, bare `rtcwake` suspend drew about 3.1 mA and stock `powerd` suspend about 2.5 mA (±0.3 mA). These estimates cover suspend alone. The running dashboard also wakes to refresh the screen and fetch weather. The test procedure is in `tools/floor_test.sh` and may require a power-button wake from stock suspend.
+
+See the [November 30 PW4 battery and suspend report](pw4-power-experiments-2026-11-30.md) for the standalone battery comparison and the later hardware and driver-tracing trials.
