@@ -87,7 +87,7 @@ function Input:emit(widget)
         if not self.held and time.since(self.down) >= time.s(0.5)
             and math.abs(latest.x - self.first.x) < 20 and math.abs(latest.y - self.first.y) < 20 then
             self.held = true
-            widget:onHold(nil, { pos = latest })
+            widget:onHold()
         end
         return
     end
@@ -96,9 +96,9 @@ function Input:emit(widget)
     if held then return end
     local dx, dy = latest.x - first.x, latest.y - first.y
     if math.abs(dx) >= 50 and math.abs(dx) > math.abs(dy) then
-        widget:onSwipe(nil, { pos = first, direction = dx > 0 and "east" or "west" })
+        widget:turnPage(dx > 0 and -1 or 1)
     elseif math.abs(dx) < 28 and math.abs(dy) < 28 then
-        widget:onTap(nil, { pos = latest })
+        widget:onTap(latest)
     end
 end
 

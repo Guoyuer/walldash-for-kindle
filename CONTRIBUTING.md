@@ -45,7 +45,7 @@ python -m pip install Pillow
 ssh kindle
 python tools/kctl.py shot
 python tools/kctl.py dash next
-sh tools/deploy_dash.sh --shots
+sh tools/deploy_dash.sh
 ```
 
 The deploy helper uses the pinned component ZIP from `ref/` by default. Pass another path to that archive as the first argument. It checks the bundle before installation, verifies the normal library entry draws and acknowledges a repaint, and restores the previous release if startup or recovery checks fail. Send dashboard commands one at a time.

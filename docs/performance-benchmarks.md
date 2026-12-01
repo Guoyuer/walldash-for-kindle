@@ -33,7 +33,9 @@ The tools read the hourly power and timing logs from `/mnt/us/deskdash_power.csv
 
 The current estimate uses the BD71827 gauge's raw coulomb counter when available. Awake time comes from the monotonic clock and can include up to about a second of RTC rounding per wake. The runtime estimate uses a 1,503 mAh reference capacity, so measure your device's full discharge for a battery-life figure.
 
-In a November 2026 test on one PW4 with firmware 5.18.1, Wi-Fi off and touch unlocked, bare `rtcwake` suspend drew about 3.1 mA and stock `powerd` suspend about 2.5 mA (±0.3 mA). These estimates cover suspend alone. The running dashboard also wakes to refresh the screen and fetch weather. The test procedure is in `tools/floor_test.sh` and may require a power-button wake from stock suspend.
+In a November 2026 test on one PW4 with firmware 5.18.1, Wi-Fi off and touch unlocked, bare `rtcwake` suspend drew about 3.1 mA and stock `powerd` suspend about 2.5 mA (±0.3 mA). These estimates cover suspend alone. The running dashboard also wakes to refresh the screen and fetch weather. The stock suspend trial required a power-button wake. See the [original measurements and procedure](https://github.com/Guoyuer/walldash-for-kindle/commit/e400b4d).
+
+The [November 30 PW4 experiment report](https://github.com/Guoyuer/walldash-for-kindle/blob/5245716/docs/pw4-power-experiments-2026-11-30.md) covers the standalone runtime, stock suspend, clock output, SDIO pulls and board power domains. A subsequent battery test scheduled interleaved 996 and 396 MHz CPU caps with 20- and 65-second RTC sleeps. The device became unreachable and the power button did not wake the display. A manual restart was required. The samples were stored in volatile memory and no complete series was retrieved. Keep the stock frequency policy. A frequency-specific cause has not been established.
 
 ## Unexpected reboots
 

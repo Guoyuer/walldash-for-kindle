@@ -21,6 +21,7 @@ end
 
 function Loop:forceRePaint()
     local widget, jobs = self.paint, self.dirty
+    if not widget and #jobs == 0 then return end
     self.paint, self.dirty = nil, {}
     local screen = self.screen
     if widget then
@@ -44,36 +45,29 @@ end
 
 function Loop:close(dashboard)
     if dashboard ~= self.dashboard then return end
-    local after = dashboard.after_close
-    dashboard.after_close = nil
     dashboard:onCloseWidget()
+    self.timers = {}
     self.dashboard = nil
-    if after then after() end
-    self.exit = 0
 end
 
 function Loop:dispatchTimers()
     local next_at = math.huge
-    local i = 1
-    while i <= #self.timers do
-        local t = self.timers[i]
+    for i, t in ipairs(self.timers) do
         if t.at <= time.now() then
             table.remove(self.timers, i)
             t.run(unpack(t.args))
             return 0
         end
         next_at = math.min(next_at, t.at)
-        i = i + 1
     end
     return math.min(1000, math.max(0, math.ceil(time.to_s(next_at - time.now()) * 1000)))
 end
 
 function Loop:run(input)
-    while not self.exit do
+    while self.dashboard do
         self:forceRePaint()
         local delay = self:dispatchTimers()
-        if not self.exit and delay > 0 then input:poll(delay, self.dashboard) end
+        if delay > 0 and self.dashboard then input:poll(delay, self.dashboard) end
     end
-    return self.exit
 end
 return Loop

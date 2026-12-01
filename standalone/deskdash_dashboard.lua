@@ -142,12 +142,6 @@ function Dashboard:init()
     self:applyOrientation()
     self.page = 1
     self.schedule = Schedule.new(Power:external(), os.time())
-    self._tick = function() self:onTick() end
-    self._poll = function() self:pollCommand() end
-    self._sleep = function() self:sleepUntilNextMinute() end
-    self._ready = function() self:reportReady() end
-    self._initial_fetch = function() self:refreshWeather() end
-    self._check_weather = function() self:checkWeather() end
     self:resetPowerStats()
     Power:resetTouch()
     self:rebuild()
@@ -164,7 +158,14 @@ function Dashboard:writeRotation()
 end
 
 function Dashboard:onShow()
-    Loop:nextTick(self._ready)
+    Loop:nextTick(self.reportReady, self)
+end
+
+local function finishPaint(sample)
+    Loop:forceRePaint()
+    Bench.mark(sample, "submit")
+    Loop:waitForVSync()
+    Bench.mark(sample, "epdc_wait")
 end
 
 function Dashboard:reportReady()
@@ -173,11 +174,10 @@ function Dashboard:reportReady()
         return
     end
     self:writeRotation()
-    Loop:forceRePaint()
-    Loop:waitForVSync()
+    finishPaint()
     logger.info("deskdash: dashboard up")   -- deploy verifies the painted screen independently of weather
-    Loop:scheduleIn(1, self._initial_fetch)
-    Loop:scheduleIn(1, self._poll)
+    Loop:scheduleIn(1, self.refreshWeather, self)
+    Loop:scheduleIn(1, self.pollCommand, self)
 end
 
 -- Debug/remote control: next|prev|refresh|weather ready|close|quit|sleep|demo|demo off|page N|tap X Y.
@@ -196,10 +196,7 @@ local function writeCommandAck(id, ok)
 end
 
 function Dashboard:ackCommand(id, ok, sample)
-    Loop:forceRePaint()
-    Bench.mark(sample, "submit")
-    Loop:waitForVSync()
-    Bench.mark(sample, "epdc_wait")
+    finishPaint(sample)
     Bench.finish(sample, self.pw.stats)
     writeCommandAck(id, ok)
 end
@@ -223,28 +220,25 @@ function Dashboard:pollCommand()
         elseif cmd == "sleep" then
             self.schedule:touch(0)
             self.force_sleep = true
-            Loop:unschedule(self._tick)
+            Loop:unschedule(self.onTick)
             self:onTick()
         elseif cmd == "flush" then self:logPower("flush")   -- write the hourly power/metrics rows now
         elseif cmd == "demo" or cmd == "demo off" then self.demo = (cmd == "demo"); self:redraw("full")
-        elseif cmd == "next" then self:onSwipe(nil, { direction = "west" })
-        elseif cmd == "prev" then self:onSwipe(nil, { direction = "east" })
+        elseif cmd == "next" then self:turnPage(1)
+        elseif cmd == "prev" then self:turnPage(-1)
         elseif cmd == "refresh" then self:onTap()
         elseif cmd == "weather ready" then
             if self.schedule.weather_at == math.huge then self:refreshWeather() end
-        elseif cmd == "close" then
-            if id then self.after_close = function() self:ackCommand(id, true) end end
+        elseif cmd == "close" or cmd == "quit" then
             self:onClose()
-            return
-        elseif cmd == "quit" then
-            self:onClose()
+            if cmd == "close" and id then self:ackCommand(id, true) end
             return
         elseif cmd:match("^page [1-4]$") then
             self:showPage(tonumber(cmd:sub(6)))
         else
             local x, y = cmd:match("^tap (%d+) (%d+)$")
             handled = x ~= nil
-            if handled then self:onTap(nil, { pos = { x = tonumber(x), y = tonumber(y) } }) end
+            if handled then self:onTap({ x = tonumber(x), y = tonumber(y) }) end
         end
         Bench.mark(sample, "dispatch")
         if id and (cmd == "refresh" or cmd == "weather ready") and self.weather_job then
@@ -256,7 +250,7 @@ function Dashboard:pollCommand()
             Bench.finish(sample, self.pw.stats)
         end
     end
-    Loop:scheduleIn(1, self._poll)
+    Loop:scheduleIn(1, self.pollCommand, self)
 end
 
 -- ---------------------------------------------------------------- data
@@ -277,7 +271,7 @@ function Dashboard:refreshWeather(manual)
     job.pid = pid
     job.deadline = time.now() + WEATHER_TIMEOUT
     self.weather_job = job
-    Loop:scheduleIn(0.25, self._check_weather)
+    Loop:scheduleIn(0.25, self.checkWeather, self)
 end
 
 function Dashboard:finishWeather(job, result)
@@ -304,7 +298,7 @@ function Dashboard:finishWeather(job, result)
     self:redraw(job.manual and "full" or "ui")
     -- The units setting changed while this request was in flight: its values are in the old units.
     if result and result.data and job.units ~= self.settings.units then
-        Loop:nextTick(function() self:refreshWeather(true) end)
+        Loop:nextTick(self.refreshWeather, self, true)
     end
     if job.ack then self:ackCommand(job.ack, self.page_ok) end
 end
@@ -318,7 +312,7 @@ function Dashboard:checkWeather()
     if not job then return end
     local done, result = WeatherJob.take(job.pid)
     if not done and time.now() < job.deadline then
-        Loop:scheduleIn(0.25, self._check_weather)
+        Loop:scheduleIn(0.25, self.checkWeather, self)
         return
     end
     self.weather_job = nil
@@ -1166,7 +1160,7 @@ function Dashboard:showPage(page)
 end
 
 function Dashboard:scheduleTick()
-    Loop:scheduleIn(Schedule.clockDelay(os.time()), self._tick)
+    Loop:scheduleIn(Schedule.clockDelay(os.time()), self.onTick, self)
 end
 
 function Dashboard:onTick()
@@ -1199,7 +1193,7 @@ function Dashboard:onTick()
     self:scheduleTick()
     self.wake_sample = sample
     Bench.mark(sample, "build")
-    if self.weather_job and sample then sample.kind = "weather_wake" end
+    if self.weather_job then sample.kind = "weather_wake" end
     self:finishWake()
 end
 
@@ -1208,7 +1202,7 @@ function Dashboard:finishWake()
         self.wake_sample = nil
         Power:restore()   -- staying awake (e.g. charger plugged in): undo the battery-mode light/Wi-Fi off
     elseif not self.weather_job then
-        Loop:nextTick(self._sleep)
+        Loop:nextTick(self.sleepUntilNextMinute, self)
     end
 end
 
@@ -1239,12 +1233,9 @@ function Dashboard:sleepUntilNextMinute()
     local secs = Schedule.sleepDelay(self:localNow(), self.force_sleep and keep_awake)
     self.force_sleep = nil
     if not secs then return end   -- too close to the minute; the regular tick handles it
-    Loop:unschedule(self._tick)
+    Loop:unschedule(self.onTick)
     -- Paint now and let the e-ink refresh finish (an interrupted refresh leaves ghosting).
-    Loop:forceRePaint()
-    Bench.mark(sample, "submit")
-    Loop:waitForVSync()
-    Bench.mark(sample, "epdc_wait")
+    finishPaint(sample)
     Power:prepareSleep(keep_awake)
     Bench.mark(sample, "radios")
     -- Leave touch locked across minute wakes. Interactive wakes restore it.
@@ -1272,18 +1263,15 @@ function Dashboard:sleepUntilNextMinute()
         self.schedule:touch(os.time())
         self:scheduleTick()
     else
-        Loop:nextTick(self._tick)
+        Loop:nextTick(self.onTick, self)
     end
 end
 
-function Dashboard:onSwipe(_, ges)
+function Dashboard:turnPage(step)
     self.schedule:touch(os.time())
-    if self.show_settings then return true end
-    local dir = ges.direction
-    if dir == "west" or dir == "east" then
-        self:showPage((self.page - 1 + (dir == "west" and 1 or -1)) % PAGES + 1)
+    if not self.show_settings then
+        self:showPage((self.page - 1 + step) % PAGES + 1)
     end
-    return true
 end
 
 function Dashboard:onPowerButton()
@@ -1298,38 +1286,27 @@ function Dashboard:onHold()
     else
         self:onClose()
     end
-    return true
 end
 
-function Dashboard:onTap(_, ges)
+function Dashboard:onTap(pos)
     self.schedule:touch(os.time())
-    local pos = ges and ges.pos
     if pos and self.show_settings then
         self:onSettingsTap(pos)
-        return true
-    end
-    if pos and self.page ~= 1 and pos.x >= self.W - GEAR_W - GEAR_RIGHT
+    elseif pos and self.page ~= 1 and pos.x >= self.W - GEAR_W - GEAR_RIGHT
         and pos.y >= self.H - FOOTER_H - FOOTER_BOTTOM then
         self.show_settings = true
         self:redraw("ui")
-        return true
+    else
+        self:refreshWeather(true)
     end
-    self:refreshWeather(true)
     return true
 end
 
 function Dashboard:onClose()
     Loop:close(self)
-    return true
 end
 
 function Dashboard:onCloseWidget()
-    Loop:unschedule(self._tick)
-    Loop:unschedule(self._poll)
-    Loop:unschedule(self._sleep)
-    Loop:unschedule(self._ready)
-    Loop:unschedule(self._initial_fetch)
-    Loop:unschedule(self._check_weather)
     local job = self.weather_job
     if job then
         self.weather_job = nil

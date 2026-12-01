@@ -41,7 +41,6 @@ if check then
     return
 end
 Loop:show(dash, "full")
-local status = Loop:run(require("input").open(Loop.screen))
-if Loop.dashboard then Loop:close(Loop.dashboard) end
+Loop:run(require("input").open(Loop.screen))
 Loop.screen:close()
-os.exit(status)
+os.exit(0)
