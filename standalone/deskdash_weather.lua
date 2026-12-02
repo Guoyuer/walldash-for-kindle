@@ -13,7 +13,7 @@ local function shellQuote(value)
 end
 
 local function curl(url, headers)
-    -- Clear KOReader's LD_LIBRARY_PATH so the system curl uses the system OpenSSL, not KOReader's bundled one.
+    -- Clear LD_LIBRARY_PATH so Kindle's curl loads the system libraries.
     local p = io.popen("LD_LIBRARY_PATH= curl -sS -f -m 20 " .. (headers or "") .. " " .. shellQuote(url))
     if not p then return nil end
     local body = p:read("*a")

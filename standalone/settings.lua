@@ -1,21 +1,14 @@
 local settings = { values = {} }
 local FILE = "../settings.lua"
-local function read(path, required)
-    local chunk, err = loadfile(path)
-    if not chunk then
-        if required then error(err) end
-        return {}
-    end
+local source = {}
+local chunk = loadfile(FILE)
+if chunk then
     local ok, values = pcall(setfenv(chunk, {}))
-    if ok and type(values) == "table" then return values end
-    if required then error("could not import WallDash settings") end
-    return {}
+    if ok and type(values) == "table" then source = values end
 end
-local migrate = arg[1] == "--import"
-local source = read(migrate and assert(arg[2]) or FILE, migrate)
 for key, value in pairs(source) do
     local kind = type(value)
-    if type(key) == "string" and key:match("^deskdash_") and key ~= "deskdash_autostart"
+    if type(key) == "string" and key:match("^deskdash_")
         and (kind == "boolean" or kind == "number" or kind == "string") then
         settings.values[key] = value
     end

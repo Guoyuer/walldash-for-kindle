@@ -43,7 +43,7 @@ local LIGHT = Blitbuffer.Color8(0x99)  -- separators, range-bar track
 local FILL = Blitbuffer.Color8(0xDD)   -- area under the hourly temperature curve
 
 local SANS, BOLD, ICONS = "NotoSans-Regular.ttf", "NotoSans-Bold.ttf", "nerdfonts/symbols.ttf"
-local HEAVY = BOLD   -- big numerals (KOReader can't see the Kindle's Amazon Ember)
+local HEAVY = BOLD   -- use the bundled bold font for large numerals
 
 local PAGES = 4
 local WEATHER_TIMEOUT = time.s(120) -- Wi-Fi, location, station discovery and forecast combined
@@ -334,8 +334,8 @@ function Dashboard:batteryLevel()
 end
 
 -- ---------------------------------------------------------------- power stats
--- Counters live in memory; one CSV row per hour (and on plug/unplug). Awake time comes for free: KOReader's
--- monotonic clock doesn't advance during suspend, so its delta between two rows is the time spent awake.
+-- Counters live in memory with one CSV row per hour and on plug/unplug.
+-- The monotonic clock stops in suspend, so its delta between rows measures awake time.
 -- charge_mAh is the fuel gauge's coulomb counter: its drop per hour is the average current in mA.
 -- It only has 1 mAh steps, so cc also logs the gauge's raw counter (BD71827 registers 0x79-0x7C, big-endian,
 -- decreasing while discharging); tools/power.py turns its change into mA.
@@ -595,7 +595,7 @@ function Dashboard:homeNotices(t)
     return alert, precip
 end
 
--- The minute digits remember their actual position after KOReader lays out the page.
+-- The minute digits record their position when the widget paints.
 local ClockDigit = TextWidget:extend{}
 function ClockDigit:paintTo(bb, x, y)
     self.x, self.y = x, y

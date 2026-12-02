@@ -10,7 +10,7 @@ python tools/package_standalone.py koreader-kindlehf-v2026.07.1.zip walldash-pw4
 
 The input is the official [KOReader kindlehf release archive](https://github.com/koreader/koreader/releases/tag/v2026.07.1). The builder verifies its SHA-256 and extracts a fixed component list.
 
-On a jailbroken PW4, exit KOReader and unpack the tarball at the root of the Kindle drive. Eject USB storage before opening **WallDash** from the library. To import the plugin's display and battery settings on the first installation, run `sh /mnt/us/walldash/launch.sh --import /mnt/us/koreader/settings.reader.lua` over SSH before opening it. The gear menu also includes the battery-mode switch.
+On a jailbroken PW4, unpack the tarball at the root of the Kindle drive and eject USB storage. If KOReader is running, exit it before opening **WallDash** from the library. Use the gear menu to change battery mode and display settings.
 
 Long-press to return to the Kindle library. A separate recovery process waits on a pipe without polling. It restores the foreground services and hardware settings when the launcher exits. The kernel releases the launch lock after a crash. The next launch can reclaim leftover startup files. The Kindle library entry starts the standalone runtime.
 

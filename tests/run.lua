@@ -3,7 +3,7 @@
 -- tools/check.sh runs this before every deploy.
 local app_dir = "standalone"
 package.path = app_dir .. "/?.lua;" .. package.path
-if not pcall(require, "logger") then   -- not inside KOReader: stub what the module needs
+if not pcall(require, "logger") then   -- stub runtime modules on the host
     package.preload.logger = function() return { info = print, warn = print, err = print, dbg = function() end } end
     package.preload.json = function() return { decode = function() error("no json on this host") end } end
 end
@@ -294,7 +294,7 @@ eq("uv high", W.uvLevel(7), "High")
 eq("unknown weather code", (W.describe(1234, true)), "—")
 eq("night icon", select(2, W.describe(0, false)) ~= select(2, W.describe(0, true)), true)
 
--- Use the real module entry points with lightweight stand-ins for KOReader and the device.
+-- Use the real module entry points with lightweight stand-ins for bundled modules and the device.
 local function loadWithStubs(name, modules, globals)
     globals.require = function(module) return modules[module] or require(module) end
     return setfenv(assert(loadfile(app_dir .. "/" .. name .. ".lua")), setmetatable(globals, { __index = _G }))()
@@ -590,8 +590,10 @@ local standalone_settings = assert(loadfile("standalone/settings.lua"))
 do
     local stage, replaced, removed, closed = nil, false, false, false
     local settings = setfenv(standalone_settings, setmetatable({
-        arg = {},
-        loadfile = function() return function() return { deskdash_battery_mode = true } end end,
+        loadfile = function(path)
+            eq("settings load from the standalone file", path, "../settings.lua")
+            return function() return { deskdash_battery_mode = false } end
+        end,
         io = { open = function()
             if stage == "open" then return nil, "disk full" end
             return {
@@ -612,6 +614,7 @@ do
             end,
         },
     }, { __index = _G }))()
+    eq("settings preserve an existing battery preference", settings:readSetting("deskdash_battery_mode", true), false)
     for _, fault in ipairs{"open", "write", "close", "rename"} do
         stage, closed, removed = fault, false, false
         local ok, saved, err = pcall(settings.flush, settings)

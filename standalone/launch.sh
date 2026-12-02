@@ -1,6 +1,10 @@
 #!/bin/sh
 # Standalone WallDash launcher for the Kindle Paperwhite 4.
 set -eu
+if [ "$#" -ne 0 ]; then
+    echo 'Usage: sh launch.sh' >&2
+    exit 1
+fi
 export LD_LIBRARY_PATH=
 ROOT=$(CDPATH= cd "$(dirname "$0")" && pwd)
 cd "$ROOT/runtime"
@@ -46,9 +50,6 @@ close_launcher() {
     if [ -f "$LOCK/taken" ]; then restore; fi
     [ ! -d "$LOCK" ] || release
 }
-if [ "${1:-}" = --import ]; then
-    exec ./luajit app/main.lua "$@"
-fi
 case "$(cut -c4-6 /proc/usid)" in
     0PP|0T[1-7]|0T[J-N]|102|103|16[Q-V]) ;;
     *) echo 'WallDash: this launcher supports the Paperwhite 4' >&2; exit 1 ;;

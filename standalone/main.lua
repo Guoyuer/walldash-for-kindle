@@ -5,11 +5,6 @@ package.cpath = "common/?.so;" .. package.cpath
 require("ffi/loadlib")
 local Settings = require("settings")
 G_reader_settings = Settings -- The bundled text and widget modules read this.
-if arg[1] == "--import" then
-    assert(Settings:flush())
-    return
-end
-
 local Loop = require("loop")
 local Device = require("device")
 Loop.screen = Device:openScreen()
