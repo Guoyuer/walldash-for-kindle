@@ -18,11 +18,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y luajit
-      - name: Check plugin and run Lua tests
+      - name: Check the standalone runtime and run Lua tests
         run: sh tools/check.sh
-      - name: Check shell and Python syntax
+      - name: Build and verify the standalone bundle
         run: |
-          for script in tools/*.sh kdev/*.sh documents/*.sh; do
-            sh -n "$script" || exit 1
-          done
           python3 -m compileall -q tools
+          curl --fail --location --retry 3 -o /tmp/walldash-components.zip \
+            https://github.com/koreader/koreader/releases/download/v2026.07.1/koreader-kindlehf-v2026.07.1.zip
+          python3 tools/package_standalone.py /tmp/walldash-components.zip /tmp/walldash-a.tar.gz
+          python3 tools/package_standalone.py /tmp/walldash-components.zip /tmp/walldash-b.tar.gz
+          cmp /tmp/walldash-a.tar.gz /tmp/walldash-b.tar.gz
+          mkdir /tmp/walldash-bundle
+          tar -xzf /tmp/walldash-a.tar.gz -C /tmp/walldash-bundle
+          cd /tmp/walldash-bundle
+          sha256sum -c walldash/SHA256SUMS

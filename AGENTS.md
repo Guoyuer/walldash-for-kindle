@@ -9,17 +9,16 @@ Use the [README](README.md) for installation and the [contribution guide](CONTRI
 - Preserve unrelated work. Read-only investigations leave files and devices alone. Verify the result at the feature's normal entry point.
 - Keep private keys, device configuration, and raw captures out of Git. `ref/` and `tools/inbox/` are local directories.
 
-## Plugin
+## Standalone runtime
 
-- `main.lua` registers the plugin and manages KOReader settings. Require plugin-local modules at load time and prefix them with `deskdash_`.
-- `deskdash_dashboard.lua` handles input, layout, refresh scheduling, and device power. `deskdash_curve.lua` handles chart interpolation. Check affected pages in both orientations and languages.
+- `standalone/main.lua` starts the runtime from the Kindle library entry. `settings.lua` owns settings persistence.
+- `deskdash_dashboard.lua` builds the four pages and dispatches actions. `schedule.lua` owns clock, weather and suspend timing, and `pw4_power.lua` handles hardware operations. Check affected pages in both orientations and languages.
 - `deskdash_weather.lua` parses and selects data. `deskdash_weather_job.lua` runs the Wi-Fi wait and requests in a background process. Keep network I/O off the UI thread. Clear `LD_LIBRARY_PATH` when running Kindle system curl.
-- Format forecast wall times with `os.date("!...")`. Use `os.time()` for elapsed wall time and KOReader's monotonic clock for awake time.
+- Format forecast wall times with `os.date("!...")`. Use `os.time()` for elapsed wall time and the monotonic clock for awake time.
 
 ## PW4 power and deployment
 
-- Keep Kindle-specific hardware operations scoped to the PW4. It uses `/dev/rtc1` for timed wake, `/proc/touch` for touch power, and the BD71827 power supply paths. Use the SDL build to check UI and a PW4 to check suspend, wake, and current draw.
-- Wait for e-ink refresh and in-flight weather before suspending. KOReader's monotonic timers pause in suspend. Preserve the minute tick on wake and restore Wi-Fi, touch, and frontlight on interactive wake or close.
-- WallDash disables KOReader's Auto suspend on PW4. Keep one owner for suspend. A past-deadline Auto suspend task has caused the UI loop to spin, with missing hourly power samples while the dashboard was open.
+- Keep Kindle-specific hardware operations scoped to the PW4. It prefers the BD71827 RTC0 for timed wake and falls back to idle RTC1 when RTC0 is unavailable. It uses `/proc/touch` for touch power and the BD71827 power supply paths. Use the deterministic offscreen check for UI and a PW4 to check suspend, wake, and current draw.
+- Wait for e-ink refresh and in-flight weather before suspending. Monotonic timers pause in suspend. Keep one suspend owner, preserve the minute tick on wake, and restore Wi-Fi, touch, and frontlight on interactive wake or close.
 - Use a wall charger during SSH development. USB mass-storage mode unmounts `/mnt/us`, and a suspended device cannot answer SSH. Send dashboard commands serially and wait for repaint acknowledgment before capturing the framebuffer.
-- Let `koreader.sh` finish restoring the stock UI before relaunching KOReader. The deploy helper verifies first paint and rolls back on startup errors.
+- Use `sh tools/deploy_dash.sh` for the standalone release. It verifies rendered frames, first paint and process recovery, and restores the previous release on startup failure.

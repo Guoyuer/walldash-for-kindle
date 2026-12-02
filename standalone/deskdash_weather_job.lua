@@ -1,12 +1,42 @@
+local ffi = require("ffi")
 local ffiutil = require("ffi/util")
 local buffer = require("string.buffer")
+local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
 local time = require("ui/time")
 local Bench = require("deskdash_benchmark")
 local Weather = require("deskdash_weather")
 
 local Job = {}
-local PATH = "/tmp/deskdash_weather."
+-- Kindle's /tmp shares a small RAM filesystem with the system logs.
+local CACHE = "../cache"
+local PREFIX = "deskdash_weather."
+local PATH = CACHE .. "/" .. PREFIX
+
+local function processExists(pid)
+    return ffi.C.kill(pid, 0) == 0 or ffi.errno() == ffi.C.EPERM
+end
+
+local function removeStaleFiles()
+    if ffi.os == "Windows" then return end
+    local ok, entries, dir = pcall(lfs.dir, CACHE)
+    if not ok then return end
+    local stale = {}
+    for name in entries, dir do
+        local pid = tonumber(name:match("^deskdash_weather%.([1-9]%d*)$")
+            or name:match("^deskdash_weather%.([1-9]%d*)%.http%.[1-4]$"))
+        if pid and pid <= 2147483647 then
+            local path = CACHE .. "/" .. name
+            -- curl can still be alive in the worker's group after WallDash exits.
+            if lfs.symlinkattributes(path, "mode") == "file" and not processExists(pid) and not processExists(-pid) then
+                table.insert(stale, path)
+            end
+        end
+    end
+    for _, path in ipairs(stale) do os.remove(path) end
+end
+
+removeStaleFiles()
 
 -- Polls 4x a second: Wi-Fi is the most expensive thing the dashboard does, so don't keep it on waiting for a poll.
 local function waitForWifi()
@@ -90,9 +120,18 @@ function Job.start(opts)
     return ffiutil.runInSubProcess(function(pid)
         local result = collect(opts, pid)
         local encoded = buffer.encode(result)
-        local file = assert(io.open(PATH .. pid, "wb"))
-        file:write(encoded)
-        file:close()
+        local path = PATH .. pid
+        local file, open_err = io.open(path, "wb")
+        if not file then
+            logger.warn("deskdash: could not open weather result", open_err)
+            return
+        end
+        local written, write_err = file:write(encoded)
+        local closed, close_err = file:close()
+        if not written or not closed then
+            logger.warn("deskdash: could not write weather result", write_err or close_err)
+            os.remove(path)
+        end
     end)
 end
 

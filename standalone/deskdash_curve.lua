@@ -1,5 +1,5 @@
 --[[--
-Pure math for the dashboard's charts (no KOReader dependencies, so tests/run.lua can test it).
+Pure math for the dashboard's charts.
 ]]
 local Curve = {}
 

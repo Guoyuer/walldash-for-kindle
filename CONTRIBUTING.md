@@ -1,6 +1,6 @@
 # Contributing to WallDash
 
-Report the Kindle model, firmware and KOReader version, power source, language, orientation, and steps to reproduce. For display bugs, include the affected page and a screenshot. Review logs and screenshots for personal information before attaching them.
+Report the Kindle model, firmware and WallDash build, power source, language, orientation, and steps to reproduce. For display bugs, include the affected page and a screenshot. Review logs and screenshots for personal information before attaching them.
 
 ## Offline checks
 
@@ -10,19 +10,13 @@ Use LuaJIT 2.1 and a POSIX shell. On Ubuntu, install LuaJIT with `sudo apt-get i
 sh tools/check.sh
 ```
 
-The script compiles the plugin, checks Lua global names, and runs the weather and chart tests without a Kindle or network connection. GitHub Actions also checks shell and Python syntax.
+The script compiles the standalone Lua modules, checks shell syntax, and runs offline tests. GitHub Actions also verifies that the pinned input archive produces identical bundles and that every file matches the bundle manifest.
 
 ## UI and hardware testing
 
-Use the [KOReader SDL emulator](https://github.com/koreader/koreader/blob/v2026.07.2/doc/Building.md#building-and-running-the-emulator) on Linux or macOS, or use WSL with graphical support. In a dedicated KOReader source checkout, copy `deskdash.koplugin/` into `plugins/`. After building KOReader, run from its root:
+The standalone deploy helper renders four pages and the settings panel in both orientations and languages and checks the offline clock. It drives the real Kindle bundle with a fixed clock and sample forecast. The 21 framebuffer hashes in `tests/expected-frames.sha256` come from the verified layout on a PW4. For an intentional visual change, review the new render and then update the baseline.
 
-```sh
-./kodev run -w=1072 -h=1448 -d=300
-```
-
-On Linux, the KOReader AppImage also runs the plugin. Copy the directory into the AppImage's data directory under `plugins/` (typically `~/.config/koreader/plugins/`) and set `EMULATE_READER_W`, `EMULATE_READER_H`, and `EMULATE_READER_DPI` when launching it.
-
-Check all four pages in portrait and landscape, including English and Chinese, 12- and 24-hour clocks, both temperature units, and the behavior when weather is unavailable. For other Kindle models, the [QEMU-based e-ink emulator](https://github.com/katadelos/eink-emulator) can help check firmware startup and installation on the supported guest images. Add hardware support only after verifying touch, suspend-to-RAM, RTC and power-button wake, Wi-Fi and frontlight recovery, and behavior both plugged in and on battery on that model.
+Use a Paperwhite 4 to verify real input, e-ink waits, charging transitions, suspend and wake. The release checks also kill the UI and launcher separately to confirm stock services recover before another launch.
 
 ## Optional Kindle development tools
 
@@ -32,7 +26,7 @@ For SSH deployment, install [Jobman](https://github.com/KindleTweaks/jobman) via
 ssh-keygen -t ed25519 -f ~/.ssh/kindle_ed25519
 ```
 
-Via USB, copy `kdev/sshd.sh` to `kdev/sshd.sh` on the Kindle drive and your **public** key to `kdev/authorized_keys`. The key stays local to your setup. Copy `documents/SSH_Start.sh` to the Kindle's `documents/` folder, eject the drive, and run **SSH - Start** from the library. The plugin also runs the helper at KOReader startup if it is installed. The helper starts root SSH with public-key authentication and permits port 22 on the Wi-Fi interface from `192.168.0.0/16`. Adjust both subnet rules in your local copy of the helper if your network uses a different range.
+Via USB, copy `kdev/sshd.sh` to `kdev/sshd.sh` on the Kindle drive and your **public** key to `kdev/authorized_keys`. The key stays local to your setup. Copy `documents/SSH_Start.sh` to the Kindle's `documents/` folder, eject the drive, and run **SSH - Start** from the library. WallDash also runs the helper at startup if it is installed. The helper starts root SSH with public-key authentication and permits port 22 on the Wi-Fi interface from `192.168.0.0/16`. Adjust both subnet rules in your local copy of the helper if your network uses a different range.
 
 In the computer's `~/.ssh/config`, replace `<kindle-wifi-ip>` with the device's Wi-Fi IP:
 
@@ -51,9 +45,9 @@ python -m pip install Pillow
 ssh kindle
 python tools/kctl.py shot
 python tools/kctl.py dash next
-sh tools/deploy_dash.sh --shots
+sh tools/deploy_dash.sh
 ```
 
-The deploy helper assumes the KPM KOReader layout. It runs the local checks, uploads the plugin, restarts KOReader, verifies the first paint, and restores the previous plugin if startup fails. Send dashboard commands one at a time.
+The deploy helper uses the pinned component ZIP from `ref/` by default. Pass another path to that archive as the first argument. It checks the bundle before installation, verifies the normal library entry draws and acknowledges a repaint, and restores the previous release if startup or recovery checks fail. Send dashboard commands one at a time.
 
 See [power and latency testing](docs/performance-benchmarks.md) for hardware benchmarks and [weather sources](docs/weather-accuracy.md) for provider selection and fallbacks.
