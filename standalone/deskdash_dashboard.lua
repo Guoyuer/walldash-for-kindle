@@ -1226,17 +1226,35 @@ end
 -- Suspend to RAM until the next minute. The loop uses a clock that stops while suspended,
 -- so the pending tick is replaced by a direct call after waking.
 function Dashboard:sleepUntilNextMinute()
+    Loop:unschedule(self.sleepUntilNextMinute)
+    local was_on_ac, keep_awake = Power:external(), exists(STAY_AWAKE_FLAG)
+    if self.weather_job then
+        self.wake_sample = nil
+        return
+    end
+    if not self:canSleep(was_on_ac, keep_awake) then
+        self.wake_sample = nil
+        Power:restore()
+        return
+    end
+    local secs = Schedule.sleepDelay(self:localNow(), self.force_sleep and keep_awake)
+    if secs and not keep_awake then
+        if Power:wifiShutdownPending() then
+            -- Let the wireless service remove the SDIO card before the kernel freezes it.
+            -- Keep the minute tick scheduled and recheck the deadline and power on retry.
+            Loop:scheduleIn(0.1, self.sleepUntilNextMinute, self)
+            return
+        end
+        secs = Schedule.sleepDelay(self:localNow())
+    end
     local sample = self.wake_sample
     self.wake_sample = nil
-    local was_on_ac, keep_awake = Power:external(), exists(STAY_AWAKE_FLAG)
-    if self.weather_job or not self:canSleep(was_on_ac, keep_awake) then return end
-    local secs = Schedule.sleepDelay(self:localNow(), self.force_sleep and keep_awake)
     self.force_sleep = nil
     if not secs then return end   -- too close to the minute; the regular tick handles it
     Loop:unschedule(self.onTick)
     -- Paint now and let the e-ink refresh finish (an interrupted refresh leaves ghosting).
     finishPaint(sample)
-    Power:prepareSleep(keep_awake)
+    Power:dimFrontlight()
     Bench.mark(sample, "radios")
     -- Leave touch locked across minute wakes. Interactive wakes restore it.
     Power:setTouch(false)

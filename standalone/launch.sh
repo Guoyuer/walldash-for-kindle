@@ -21,6 +21,10 @@ restore() {
     if [ -n "$wifi" ]; then timeout 4 lipc-set-prop -i com.lab126.cmd wirelessEnable "$wifi" || true; fi
     if [ -n "$brightness" ]; then printf '%s' "$brightness" > /sys/class/backlight/bl/brightness || true; fi
     if [ -n "$pm_trace" ]; then printf '%s' "$pm_trace" > /sys/power/pm_print_times || true; fi
+    # Leave a pending alarm available to the owner that set it.
+    if [ -n "$rtc0_wakeup" ] && rtc0_alarm=$(cat /sys/class/rtc/rtc0/wakealarm 2>/dev/null) && [ -z "$rtc0_alarm" ]; then
+        printf '%s\n' "$rtc0_wakeup" > /sys/class/rtc/rtc0/device/power/wakeup || true
+    fi
     if [ -f "$LOCK/frame" ]; then cat "$LOCK/frame" > /dev/fb0 || true; fi
     kill -CONT "$wm" 2>/dev/null || true
     if [ -n "$volumd" ]; then kill -CONT "$volumd" 2>/dev/null || true; fi
@@ -85,6 +89,7 @@ wifi=$(timeout 4 lipc-get-prop com.lab126.cmd wirelessEnable)
 screensaver=$(timeout 4 lipc-get-prop com.lab126.powerd preventScreenSaver)
 brightness=$(cat /sys/class/backlight/bl/brightness)
 pm_trace=$(cat /sys/power/pm_print_times 2>/dev/null || true)
+rtc0_wakeup=$(cat /sys/class/rtc/rtc0/device/power/wakeup 2>/dev/null || true)
 if ! cat /dev/fb0 > "$LOCK/frame"; then rm -f "$LOCK/frame"; fi
 statusbar=
 if status statusbar | grep -q 'start/running'; then statusbar=1; fi

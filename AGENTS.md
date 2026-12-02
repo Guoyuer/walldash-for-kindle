@@ -18,7 +18,7 @@ Use the [README](README.md) for installation and the [contribution guide](CONTRI
 
 ## PW4 power and deployment
 
-- Keep Kindle-specific hardware operations scoped to the PW4. It uses `/dev/rtc1` for timed wake, `/proc/touch` for touch power, and the BD71827 power supply paths. Use the deterministic offscreen check for UI and a PW4 to check suspend, wake, and current draw.
+- Keep Kindle-specific hardware operations scoped to the PW4. It prefers the BD71827 RTC0 for timed wake and falls back to idle RTC1 when RTC0 is unavailable. It uses `/proc/touch` for touch power and the BD71827 power supply paths. Use the deterministic offscreen check for UI and a PW4 to check suspend, wake, and current draw.
 - Wait for e-ink refresh and in-flight weather before suspending. Monotonic timers pause in suspend. Keep one suspend owner, preserve the minute tick on wake, and restore Wi-Fi, touch, and frontlight on interactive wake or close.
 - Use a wall charger during SSH development. USB mass-storage mode unmounts `/mnt/us`, and a suspended device cannot answer SSH. Send dashboard commands serially and wait for repaint acknowledgment before capturing the framebuffer.
 - Use `sh tools/deploy_dash.sh` for the standalone release. It verifies rendered frames, first paint and process recovery, and restores the previous release on startup failure.

@@ -336,11 +336,20 @@ do
     local trace, kernel_log = "0", {}
     local paints, ticks, closed = 0, 0, 0
     local ac = false
+    local wlan, sdio, retry
+    local rtc0_clock, rtc0_alarm, rtc0_wakeup
+    local rtc1_alarm, rtc0_calls, rtc1_calls = "", 0, 0
+    local rtc0_conflict, rtc0_bad_readback, rtc0_failed_suspend
     local widget = { extend = function(_, definition) return definition end }
     local modules = setmetatable({
-        device = { screen = { scaleBySize = function(_, n) return n end }, isKindle = function() return true end },
+        device = { screen = { scaleBySize = function(_, n) return n end }, isKindle = function() return true end,
+            takeRefreshTrace = function() return "epdc_wait=marker:4,rc:0,errno:0,ms:12.0" end },
         ["ffi/blitbuffer"] = { Color8 = identity },
-        loop = { unschedule = nop, forceRePaint = nop, waitForVSync = nop, nextTick = nop },
+        loop = { unschedule = nop, forceRePaint = nop, waitForVSync = nop, nextTick = nop,
+            scheduleIn = function(_, delay, action, target)
+                assert(delay == 0.1)
+                retry = function() action(target) end
+            end },
         ["ui/time"] = { now = function() return clock end, since = function(t) return clock - t end, s = identity,
             to_number = identity },
         logger = { warn = nop },
@@ -356,6 +365,39 @@ do
                         close = function() return true end }
                 elseif path == "/sys/class/power_supply/bd71827_ac/online" then
                     return { read = function() return ac and "1" or "0" end, close = nop }
+                elseif path == "/sys/class/rtc/rtc0/since_epoch" and rtc0_clock then
+                    return { read = function() return rtc0_clock end, close = nop }
+                elseif path == "/sys/class/rtc/rtc0/device/power/wakeup" and rtc0_wakeup then
+                    return { read = function() return rtc0_wakeup end,
+                        write = function(_, value) rtc0_wakeup = value; return true end,
+                        close = function() return true end }
+                elseif path == "/sys/class/rtc/rtc0/wakealarm" and rtc0_alarm then
+                    return { read = function(_, format)
+                            if format == "*a" then return rtc0_alarm end
+                            return rtc0_alarm:match("^([^\n]+)")
+                        end,
+                        write = function(_, value)
+                            if rtc0_conflict then rtc0_alarm = "3434\n"; return nil end
+                            if rtc0_bad_readback then rtc0_alarm = "4545\n"; return true end
+                            rtc0_alarm = value == 0 and "" or value .. "\n"
+                            return true
+                        end,
+                        close = function() return true end }
+                elseif path == "/sys/class/rtc/rtc1/wakealarm" and rtc1_alarm then
+                    return { read = function() return rtc1_alarm end, close = nop }
+                elseif path == "/sys/power/state" and mode == "w" then
+                    return { write = function(_, value)
+                            assert(value == "mem" and rtc0_wakeup == "enabled")
+                            rtc0_calls = rtc0_calls + 1
+                            if rtc0_failed_suspend then return nil end
+                            wall = wall + rtc_elapsed
+                            return true
+                        end,
+                        close = function() return true end }
+                elseif path == "/sys/class/net/wlan0/operstate" and wlan then
+                    return { read = function() return wlan end, close = nop }
+                elseif path == "/sys/class/mmc_host/mmc0/mmc0:0001/type" and sdio then
+                    return { read = function() return sdio end, close = nop }
                 elseif path == "/sys/class/backlight/bl/brightness" then
                     return { read = function() return tostring(brightness) end, write = function(_, value)
                         if ignore_first_dim and value == 0 then
@@ -379,6 +421,8 @@ do
         },
         os = { time = function() return wall end, execute = function(command)
             if command:match("^rtcwake") then
+                assert(command:find("-d /dev/rtc1 -m mem", 1, true))
+                rtc1_calls = rtc1_calls + 1
                 assert(trace == "1", "driver tracing must be enabled at the suspend boundary")
                 assert(brightness == 0, "driver readback must confirm the frontlight is off before suspend")
                 wall = wall + rtc_elapsed
@@ -419,8 +463,100 @@ do
     eq("trace setting is restored after suspend returns", trace, "0")
     eq("kernel begin marker includes the cycle and requested alarm",
         kernel_log[1]:match("walldash: mem 1000 begin rtc=30s") ~= nil, true)
+    eq("kernel begin marker includes the latest EPDC wait result",
+        kernel_log[1]:find("epdc_wait=marker:4,rc:0,errno:0,ms:12.0", 1, true) ~= nil, true)
+    eq("kernel return marker records time spent awake", kernel_log[2]:find("awake_ms=0.0", 1, true) ~= nil, true)
     eq("kernel return marker records the same cycle and error status",
         kernel_log[2]:match("walldash: mem 1000 return rc=1") ~= nil, true)
+
+    local function runRetry()
+        local action = assert(retry)
+        retry = nil
+        action()
+    end
+    local function startRadioShutdown()
+        modules.pw4_power:restore()
+        dash.schedule = Schedule.new(false, 0)
+        wlan, sdio, rtc_elapsed = "dormant", "SDIO", 30
+        dash:sleepUntilNextMinute()
+    end
+    local logged = #kernel_log
+    startRadioShutdown()
+    eq("Wi-Fi close acknowledgment keeps the system awake while the card is registered", #kernel_log, logged)
+    eq("shutdown wait leaves touch responsive", touched, true)
+    wlan = nil
+    runRetry()
+    eq("removing the interface alone still waits for SDIO", #kernel_log, logged)
+    sdio = nil
+    runRetry()
+    eq("suspend starts once both Wi-Fi devices are removed", #kernel_log, logged + 2)
+    eq("kernel marker records SDIO removal", kernel_log[logged + 1]:find("sdio=absent wifi_settle=removed", 1, true) ~= nil, true)
+
+    logged = #kernel_log
+    startRadioShutdown()
+    clock = clock + 2
+    runRetry()
+    eq("unremoved SDIO card does not block sleep indefinitely", #kernel_log, logged + 2)
+    eq("kernel marker records teardown timeout", kernel_log[logged + 1]:find("sdio=SDIO wifi_settle=timeout", 1, true) ~= nil, true)
+    eq("same shutdown request does not cause a new wait every minute", modules.pw4_power:wifiShutdownPending(), false)
+
+    logged = #kernel_log
+    startRadioShutdown()
+    ac = true
+    runRetry()
+    eq("plugging in cancels pending suspend", #kernel_log, logged)
+    eq("plugging in restores Wi-Fi while staying awake", wifi and touched, true)
+
+    local second = 55
+    ac = false
+    dash.localNow = function() return second end
+    startRadioShutdown()
+    second = 56
+    runRetry()
+    eq("Wi-Fi wait leaves the minute tick intact near the RTC cutoff", #kernel_log, logged)
+    eq("Wi-Fi wait stops retrying inside the RTC cutoff", retry, nil)
+
+    local power = modules.pw4_power
+    rtc0_clock, rtc0_alarm, rtc0_wakeup = "2000", "", "disabled"
+    brightness = 0
+    local previous_rtc1_calls = rtc1_calls
+    logged = #kernel_log
+    eq("free RTC0 is preferred for real mem suspend", power:suspend(30, false), true)
+    eq("RTC0 uses the hardware clock plus the requested delay and margin",
+        kernel_log[logged + 1]:find("rtc_device=rtc0 rtc0_alarm=2031", 1, true) ~= nil, true)
+    eq("RTC0 cleanup clears its still-pending alarm after wake", rtc0_alarm, "")
+    eq("RTC0 cleanup restores the disabled wake flag", rtc0_wakeup, "disabled")
+    eq("successful RTC0 selection never touches RTC1", rtc1_calls, previous_rtc1_calls)
+
+    rtc0_alarm = "3333\n"
+    eq("reserved RTC0 falls back to an idle RTC1", power:suspend(30, false), true)
+    eq("stock RTC0 alarm is preserved", rtc0_alarm, "3333\n")
+    eq("RTC0 wake flag stays untouched when already reserved", rtc0_wakeup, "disabled")
+    eq("fallback uses RTC1 once", rtc1_calls, previous_rtc1_calls + 1)
+
+    rtc1_alarm = "4444\n"
+    eq("busy alarms skip suspend", power:suspend(30, false), false)
+    rtc1_alarm = nil
+    eq("unreadable RTC1 state also skips suspend", power:suspend(30, false), false)
+    eq("reserved or unknown RTC1 is never touched", rtc1_calls, previous_rtc1_calls + 1)
+
+    rtc0_alarm, rtc1_alarm, rtc0_conflict = "", "", true
+    eq("RTC0 reservation lost at arm time falls back", power:suspend(30, false), true)
+    eq("failed RTC0 arm preserves the competing alarm", rtc0_alarm, "3434\n")
+    rtc0_conflict = false
+
+    rtc0_alarm, rtc0_bad_readback = "", true
+    eq("unverified RTC0 arm falls back", power:suspend(30, false), true)
+    eq("RTC0 cleanup leaves a different read-back alarm alone", rtc0_alarm, "4545\n")
+    rtc0_bad_readback = false
+
+    rtc0_alarm, rtc0_wakeup, rtc0_failed_suspend = "", "disabled", true
+    previous_rtc1_calls = rtc1_calls
+    eq("a failed mem request is reported without a second suspend", power:suspend(30, false), false)
+    eq("failed RTC0 suspend still clears its alarm", rtc0_alarm, "")
+    eq("failed RTC0 suspend restores its wake flag", rtc0_wakeup, "disabled")
+    eq("failed RTC0 mem request leaves RTC1 untouched", rtc1_calls, previous_rtc1_calls)
+    eq("RTC0 uses the standard kernel mem entry", rtc0_calls, 2)
 end
 
 do
