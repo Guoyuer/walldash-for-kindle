@@ -4,6 +4,8 @@ Schedule.__index = Schedule
 local NIGHT = { from = 2, to = 5, step = 10 }
 local FORECAST_GAP = 5 * 60
 local RETRY_MAX = 15 * 60
+local BATTERY_RETRY_MIN = 5 * 60
+local BATTERY_RETRY_MAX = 30 * 60
 local SUSPEND_WARNING = 3
 
 function Schedule.new(ac, wall)
@@ -39,7 +41,9 @@ function Schedule:powerTick(ac, wall, local_now)
     if changed then
         self.ac = ac
         self.suspend_failures, self.suspend_retry_at = nil, nil
-        if self.last_weather and not self.weather_retry then
+        if ac and self.weather_retry then
+            self.weather_at = math.min(self.weather_at, wall + RETRY_MAX)
+        elseif self.last_weather and not self.weather_retry then
             self.weather_at = regularWeather(wall, local_now, ac, math.max(0, self.last_weather + FORECAST_GAP - wall))
         end
     end
@@ -54,12 +58,15 @@ function Schedule:weatherDue(wall, local_now)
     return not Schedule.isNight(local_now) and wall >= self.weather_at
 end
 
-function Schedule:weatherFinished(wall, local_now, ok, ac)
+function Schedule:weatherFinished(wall, local_now, ok, ac, has_forecast)
     if ok then
         self.last_weather, self.weather_retry = wall, nil
         self.weather_at = regularWeather(wall, local_now, ac, FORECAST_GAP)
     else
-        self.weather_retry = math.min((self.weather_retry or 30) * 2, RETRY_MAX)
+        local can_wait = not ac and has_forecast
+        local minimum = can_wait and BATTERY_RETRY_MIN or 60
+        local maximum = can_wait and BATTERY_RETRY_MAX or RETRY_MAX
+        self.weather_retry = math.min(math.max((self.weather_retry or 0) * 2, minimum), maximum)
         self.weather_at = wall + self.weather_retry
     end
 end

@@ -173,6 +173,24 @@ do
     eq("imminent minute boundary does not arm RTC", Schedule.sleepDelay(at("13:20:58")), nil)
     eq("interactive page returns to clock after two minutes", schedule:returnHome(2, at("13:05:00")), true)
 end
+do
+    local wall = at("08:03:00")
+    local schedule = Schedule.new(false, wall)
+    for _, delay in ipairs{ 300, 600, 1200, 1800, 1800 } do
+        schedule:weatherFinished(wall, wall, false, false, true)
+        eq("cached forecast limits battery retries", schedule.weather_at - wall, delay)
+        wall = wall + delay
+    end
+    schedule:weatherFinished(wall, wall, false, false, true)
+    schedule:powerTick(true, wall + 10, wall + 10)
+    eq("charging shortens a long battery retry", schedule.weather_at, wall + 10 + 900)
+    schedule:weatherFinished(wall, wall, true, false, true)
+    schedule:weatherFinished(wall, wall, false, false, true)
+    eq("a successful forecast resets battery backoff", schedule.weather_at - wall, 300)
+    schedule = Schedule.new(true, wall)
+    schedule:weatherFinished(wall, wall, false, true, true)
+    eq("charging keeps the quick first retry even with a forecast", schedule.weather_at - wall, 60)
+end
 eq("missing forecast body", select(2, W.parseForecast(nil)), "no response")
 eq("missing alerts body", W.parseAlerts(nil), nil)
 eq("missing AQI body", W.parseAirQuality(nil), nil)
@@ -301,6 +319,25 @@ local function loadWithStubs(name, modules, globals)
 end
 
 do
+    local events = {}
+    local loop = loadWithStubs("loop", { ["ui/time"] = {
+        now = function() return 0 end, s = function(n) return n end,
+    } }, {})
+    local function mark(name) events[#events + 1] = name end
+    loop.screen = { beforePaint = function() end, afterPaint = function() end,
+        getWidth = function() return 1 end, getHeight = function() return 1 end,
+        refreshFull = function() mark("refresh") end }
+    local dashboard = {
+        paintTo = function() mark("paint") end,
+        reportReady = function(self) mark("ready"); loop:close(self) end,
+        onCloseWidget = function() mark("close") end,
+    }
+    loop:show(dashboard, "full")
+    loop:run({ poll = function() error("polled after close") end })
+    eq("startup paints before ready and close ends the loop", table.concat(events, ","), "paint,refresh,ready,close")
+end
+
+do
     local files = { "deskdash_weather.101", "deskdash_weather.101.http.4", "deskdash_weather.102",
         "deskdash_weather.103.http.1", "deskdash_weather.104", "deskdash_weather.105", "deskdash_weather.999.http.5",
         "deskdash_weather.999.extra", "fontlist" }
@@ -309,9 +346,13 @@ do
         errno = pid == 104 and 1 or 3
         return (pid == 102 or pid == -103) and 0 or -1
     end }
-    loadWithStubs("deskdash_weather_job", {
+    local reaped, group_alive, killed = false, true, nil
+    local job = loadWithStubs("deskdash_weather_job", {
         ffi = { os = "Linux", C = library, errno = function() return errno end },
-        ["ffi/util"] = {},
+        ["ffi/util"] = {
+            terminateSubProcess = function(pid) killed = pid end,
+            isSubProcessDone = function() return reaped end,
+        },
         ["libs/libkoreader-lfs"] = {
             dir = function()
                 local index = 0
@@ -325,6 +366,19 @@ do
     }, { os = { remove = function(path) table.insert(removed, path) end } })
     eq("weather startup removes only orphaned result and download files", table.concat(removed, ","),
         "../cache/deskdash_weather.101,../cache/deskdash_weather.101.http.4")
+    removed = {}
+    library.kill = function(pid) errno = 3; return pid == -301 and group_alive and 0 or -1 end
+    job.cancel(301) -- closing the dashboard has no event loop for retries
+    eq("close signals the worker and leaves live files alone", killed == 301 and #removed == 0, true)
+    local retry
+    local loop = { scheduleIn = function(_, _, fn, ...) local args = {...}; retry = function() fn(unpack(args)) end end }
+    job.cancel(301, loop)
+    reaped = true
+    retry()
+    eq("reaping the worker preserves files still owned by curl", #removed, 0)
+    group_alive = false
+    retry()
+    eq("timeout cleanup removes the result and four download files", #removed, 5)
 end
 
 do
@@ -349,10 +403,11 @@ do
             scheduleIn = function(_, delay, action, target)
                 assert(delay == 0.1)
                 retry = function() action(target) end
-            end },
+            end,
+            close = function() closed = closed + 1 end },
         ["ui/time"] = { now = function() return clock end, since = function(t) return clock - t end, s = identity,
             to_number = identity },
-        logger = { warn = nop },
+        logger = { warn = nop, info = nop },
         deskdash_weather = W,
         deskdash_benchmark = { mark = nop, finish = nop, add = nop },
         deskdash_weather_job = {},
@@ -419,7 +474,7 @@ do
                 return { read = function() return wifi and "1" or "0" end, close = nop }
             end,
         },
-        os = { time = function() return wall end, execute = function(command)
+        os = { date = os.date, time = function() return wall end, execute = function(command)
             if command:match("^rtcwake") then
                 assert(command:find("-d /dev/rtc1 -m mem", 1, true))
                 rtc1_calls = rtc1_calls + 1
@@ -434,11 +489,19 @@ do
     }
     modules.pw4_power = loadWithStubs("pw4_power", modules, simulated)
     local Dashboard = loadWithStubs("deskdash_dashboard", modules, simulated)
+    local preferences = { units = "metric", city = "Home" }
+    local weather_dash = setmetatable({ settings = preferences, location = { city = preferences.city },
+        pw = { wifi = 0 }, schedule = Schedule.new(false, wall), redraw = nop }, { __index = Dashboard })
+    weather_dash:finishWeather({ units = "metric" }, {
+        data = {}, wifi_s = 1, location = { lat = 40, lon = -73, offset = -18000, city = "Detected" },
+    })
+    eq("automatic coordinates are available to the session", weather_dash.location.lon, -73)
+    eq("automatic location keeps the configured city label", weather_dash.location.city, "Home")
+    eq("automatic coordinates stay outside the preferences", preferences.lat or preferences.lon, nil)
     local dash = setmetatable({
         settings = { battery_mode = true }, pw = { wakes = 0 }, page = 1, schedule = Schedule.new(false, 0),
         localNow = function() return 30 end,
         redraw = function() paints = paints + 1 end, scheduleTick = function() ticks = ticks + 1 end,
-        onClose = function() closed = closed + 1 end,
     }, { __index = Dashboard })
     for _, delay in ipairs{ 60, 120, 240, 480, 900, 900 } do
         dash:sleepUntilNextMinute()
@@ -588,14 +651,14 @@ end
 
 local standalone_settings = assert(loadfile("standalone/settings.lua"))
 do
-    local stage, replaced, removed, closed = nil, false, false, false
+    local stage, replaced, removed, closed, contents = nil, false, false, false, nil
     local settings = setfenv(standalone_settings, setmetatable({
         arg = {},
-        loadfile = function() return function() return { deskdash_battery_mode = true } end end,
+        loadfile = function() return function() return { deskdash_battery_mode = false, deskdash_city = "Home" } end end,
         io = { open = function()
             if stage == "open" then return nil, "disk full" end
             return {
-                write = function() if stage == "write" then return nil, "disk full" end return true end,
+                write = function(_, data) if stage == "write" then return nil, "disk full" end contents = data; return true end,
                 close = function()
                     closed = true
                     if stage == "close" then return nil, "disk full" end
@@ -621,6 +684,18 @@ do
     end
     stage = nil
     eq("settings can be saved after space is restored", settings:flush() and replaced, true)
+    local prefs = settings.preferences
+    eq("legacy false overrides the battery default", prefs.battery_mode, false)
+    eq("missing language uses the default", prefs.language, "en")
+    stage = "rename"
+    settings:change("language", "zh")
+    eq("failed save rolls the live preference back", prefs.language, "en")
+    stage = nil
+    assert(settings:change("language", "zh"))
+    eq("successful save updates the same live preferences", prefs.language, "zh")
+    local saved = assert(loadstring(contents))()
+    eq("saving a preference retains the configured city", saved.deskdash_city, "Home")
+    eq("saving a preference leaves unconfigured coordinates absent", saved.deskdash_lat or saved.deskdash_lon, nil)
 end
 
 local standalone_input = assert(loadfile("standalone/input.lua"))

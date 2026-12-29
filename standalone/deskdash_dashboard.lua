@@ -157,10 +157,6 @@ function Dashboard:writeRotation()
     end
 end
 
-function Dashboard:onShow()
-    Loop:nextTick(self.reportReady, self)
-end
-
 local function finishPaint(sample)
     Loop:forceRePaint()
     Bench.mark(sample, "submit")
@@ -170,7 +166,7 @@ end
 
 function Dashboard:reportReady()
     if self.power_failed then
-        self:onClose()
+        Loop:close(self)
         return
     end
     self:writeRotation()
@@ -230,7 +226,7 @@ function Dashboard:pollCommand()
         elseif cmd == "weather ready" then
             if self.schedule.weather_at == math.huge then self:refreshWeather() end
         elseif cmd == "close" or cmd == "quit" then
-            self:onClose()
+            Loop:close(self)
             if cmd == "close" and id then self:ackCommand(id, true) end
             return
         elseif cmd:match("^page [1-4]$") then
@@ -260,7 +256,7 @@ function Dashboard:refreshWeather(manual)
     local job = { initial = self.schedule.weather_at == math.huge, manual = manual, units = self.settings.units }
     self.pw.fetches = self.pw.fetches + 1
     Power:setWifi(true)
-    local pid, err = WeatherJob.start{ settings = self.settings, station = self.station,
+    local pid, err = WeatherJob.start{ location = self.location, units = job.units, station = self.station,
         kindle = Device:isKindle(), benchmark = self.benchmark,
         want_aq = manual or not self.aq_at or os.time() - self.aq_at >= AQ_EVERY }
     if not pid then
@@ -278,10 +274,10 @@ function Dashboard:finishWeather(job, result)
     if result then
         self.pw.wifi = self.pw.wifi + result.wifi_s
         for _, phase in ipairs(result.phases or {}) do Bench.add(self.pw.stats, "weather." .. phase[1], phase[2]) end
-        local loc, s = result.location, self.settings
+        local loc = result.location
         if loc then
-            s.lat, s.lon, s.city = loc.lat, loc.lon, s.city or loc.city
-            self.offset = loc.offset
+            loc.city = self.location.city or loc.city
+            self.location = loc
         end
         self.data = result.data or self.data
         self.alerts = result.alerts or self.alerts
@@ -292,7 +288,7 @@ function Dashboard:finishWeather(job, result)
     local ok = result and result.data ~= nil
     if not ok then self.pw.fails = self.pw.fails + 1 end
     local wall, local_now = os.time(), self:localNow()
-    self.schedule:weatherFinished(wall, local_now, ok, Power:external())
+    self.schedule:weatherFinished(wall, local_now, ok, Power:external(), self.data ~= nil)
     logger.info("deskdash: next weather at", os.date("!%H:%M", self.schedule.weather_at - wall + local_now))
     if job.initial then self:logPower("start") end
     self:redraw(job.manual and "full" or "ui")
@@ -301,10 +297,6 @@ function Dashboard:finishWeather(job, result)
         Loop:nextTick(self.refreshWeather, self, true)
     end
     if job.ack then self:ackCommand(job.ack, self.page_ok) end
-end
-
-local function discardWeather(pid)
-    if not WeatherJob.take(pid, true) then Loop:scheduleIn(0.25, discardWeather, pid) end
 end
 
 function Dashboard:checkWeather()
@@ -318,8 +310,7 @@ function Dashboard:checkWeather()
     self.weather_job = nil
     if not done then
         logger.warn("deskdash: weather worker timed out")
-        WeatherJob.cancel(job.pid)
-        discardWeather(job.pid)
+        WeatherJob.cancel(job.pid, Loop)
     elseif not result then
         logger.warn("deskdash: weather worker returned no result")
     end
@@ -440,7 +431,7 @@ end
 -- Match the forecast's local clock fields. Use os.time() for elapsed time and UTC timestamps.
 function Dashboard:localNow()
     local now = os.time()
-    local offset = (self.data and self.data.utc_offset_seconds) or self.offset
+    local offset = (self.data and self.data.utc_offset_seconds) or self.location.offset
     if offset then return now + offset end
     -- Before geolocation, use the Kindle's configured time zone for the first paint.
     return parseWallTime(os.date("%Y-%m-%dT%H:%M", now)) + now % 60
@@ -525,7 +516,6 @@ function Dashboard:onSettingsTap(pos)
                 return
             end
             self.settings_save_failed = nil
-            self.settings[key] = value
             if key == "landscape" then
                 self.show_settings = nil
                 self:applyOrientation()
@@ -553,12 +543,11 @@ function Dashboard:footer()
 end
 
 function Dashboard:header(title)
-    local s = self.settings
     return VerticalGroup:new{ align = "center",
         vspan(self.landscape and 22 or 38),
         txt(self:tr(title), BOLD, 46, BLACK),
         vspan(8),
-        txt((s.city or "") .. "  ·  " .. self:hhmm(self:localNow()), SANS, 34, GRAY, self.W - 80),
+        txt((self.location.city or "") .. "  ·  " .. self:hhmm(self:localNow()), SANS, 34, GRAY, self.W - 80),
         vspan(self.landscape and 18 or 30),
     }
 end
@@ -1302,7 +1291,7 @@ function Dashboard:onHold()
         self.show_settings = nil
         self:redraw("ui")
     else
-        self:onClose()
+        Loop:close(self)
     end
 end
 
@@ -1320,16 +1309,11 @@ function Dashboard:onTap(pos)
     return true
 end
 
-function Dashboard:onClose()
-    Loop:close(self)
-end
-
 function Dashboard:onCloseWidget()
     local job = self.weather_job
     if job then
         self.weather_job = nil
         WeatherJob.cancel(job.pid)
-        discardWeather(job.pid)
         if job.ack then writeCommandAck(job.ack, false) end
     end
     self:logPower("close")

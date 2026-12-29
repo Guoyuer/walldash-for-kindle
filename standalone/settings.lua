@@ -26,6 +26,12 @@ function settings:readSetting(key, default)
     return self.values[key]
 end
 
+local defaults = { battery_mode = true, clock_24h = true, invert_colors = false,
+    landscape = false, language = "en", units = "metric" }
+settings.preferences = setmetatable({}, { __index = function(_, key)
+    return settings:readSetting("deskdash_" .. key, defaults[key])
+end })
+
 function settings:has(key) return self.values[key] ~= nil end
 function settings:isTrue(key) return self.values[key] == true end
 function settings:nilOrTrue(key) return self.values[key] ~= false end

@@ -71,9 +71,8 @@ local function waitForWifi()
     return false
 end
 
--- opts: settings, station, kindle, benchmark, want_aq
+-- opts: location, units, station, kindle, benchmark, want_aq
 local function collect(opts, pid)
-    local settings = opts.settings
     local sample = Bench.start(opts.benchmark, "weather")
     local wifi_started = time.now()
     local connected = not opts.kindle or waitForWifi()
@@ -85,7 +84,7 @@ local function collect(opts, pid)
         return result
     end
 
-    local lat, lon = settings.lat, settings.lon
+    local lat, lon = opts.location.lat, opts.location.lon
     if not (lat and lon) then
         local loc = Weather.locate()
         if loc then
@@ -98,7 +97,7 @@ local function collect(opts, pid)
         local station = opts.station or Weather.findStation(lat, lon)   -- once; the dashboard caches it
         result.station = station
         Bench.mark(sample, "station")
-        local requests = { Weather.forecastRequest(lat, lon, settings.units), Weather.alertsRequest(lat, lon) }
+        local requests = { Weather.forecastRequest(lat, lon, opts.units), Weather.alertsRequest(lat, lon) }
         local obs_i, aq_i
         if station then table.insert(requests, Weather.observationRequest(station)); obs_i = #requests end
         if opts.want_aq then table.insert(requests, Weather.airQualityRequest(lat, lon)); aq_i = #requests end
@@ -136,15 +135,9 @@ function Job.start(opts)
 end
 
 -- Read only after the child has exited. A temporary file avoids pipe-buffer stalls.
-function Job.take(pid, discard)
+function Job.take(pid)
     if not ffiutil.isSubProcessDone(pid) then return false end
     local path = PATH .. pid
-    if discard then
-        os.remove(path)
-        -- A cancelled worker may have left one file for each of its four parallel requests.
-        for i = 1, 4 do os.remove(path .. ".http." .. i) end
-        return true
-    end
     local file = io.open(path, "rb")
     if not file then return true end
     local encoded = file:read("*a")
@@ -154,8 +147,22 @@ function Job.take(pid, discard)
     return true, ok and type(result) == "table" and result or nil
 end
 
-function Job.cancel(pid)
+local function discard(pid, loop, reaped)
+    reaped = reaped or ffiutil.isSubProcessDone(pid)
+    if reaped and processExists(pid) then return end -- PID has been reused.
+    if reaped and not processExists(-pid) then
+        local path = PATH .. pid
+        os.remove(path)
+        for i = 1, 4 do os.remove(path .. ".http." .. i) end
+    elseif loop then
+        loop:scheduleIn(0.25, discard, pid, loop, reaped)
+    end
+end
+
+-- On close, leave any still-live group's files for the next startup scan.
+function Job.cancel(pid, loop)
     ffiutil.terminateSubProcess(pid)
+    discard(pid, loop)
 end
 
 return Job

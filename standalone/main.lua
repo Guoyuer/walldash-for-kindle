@@ -20,19 +20,9 @@ if arg[1] == "--check" then
     assert(os.getenv("WALLDASH_OFFSCREEN") == "1")
     check = assert(loadfile(assert(arg[2], "expected render test script")))()
 end
-local function setting(name, default)
-    return Settings:readSetting("deskdash_" .. name, default)
-end
 local dash = Dashboard:new{
-    settings = {
-        battery_mode = setting("battery_mode", true),
-        clock_24h = setting("clock_24h", true),
-        invert_colors = setting("invert_colors", false),
-        landscape = setting("landscape", false),
-        language = setting("language", "en"),
-        units = setting("units", "metric"),
-        lat = setting("lat"), lon = setting("lon"), city = setting("city"),
-    },
+    settings = Settings.preferences,
+    location = { lat = Settings.preferences.lat, lon = Settings.preferences.lon, city = Settings.preferences.city },
 }
 logger.info("deskdash: standalone started")
 if check then

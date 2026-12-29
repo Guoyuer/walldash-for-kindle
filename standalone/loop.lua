@@ -40,7 +40,7 @@ function Loop:waitForVSync() self.screen:refreshWaitForLast() end
 function Loop:show(dashboard, mode)
     self.dashboard = dashboard
     self:setDirty(dashboard, mode)
-    dashboard:onShow()
+    self:nextTick(dashboard.reportReady, dashboard)
 end
 
 function Loop:close(dashboard)

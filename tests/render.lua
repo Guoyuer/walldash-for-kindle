@@ -48,7 +48,7 @@ return function(dash, loop, out)
         loop:forceRePaint()
         assert(hashes:write(sha256(bufferString(loop.screen.bb)), "  ", name, "\n"))
     end
-    dash.settings.city, dash.settings.units, dash.settings.clock_24h = "Queens", "metric", true
+    dash.location.city, dash.settings.units, dash.settings.clock_24h = "Queens", "metric", true
     dash.settings.invert_colors = false
     dash.data = assert(Weather.parseForecast(require("rapidjson").encode(forecast)))
     for _, landscape in ipairs{ false, true } do
